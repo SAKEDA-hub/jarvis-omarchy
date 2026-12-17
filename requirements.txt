@@ -1,0 +1,29 @@
+# === Core & Async Config (Ultra-lightweight: NO PyTorch!) ===
+pyyaml>=6.0.2
+python-dotenv>=1.0.1
+pydantic>=2.9.0
+aiosqlite>=0.20.0
+colorama>=0.4.6
+httpx>=0.27.2
+psutil>=6.1.0
+
+# === LLM SDKs ===
+google-genai>=1.10.0
+groq>=0.18.0
+
+# === Lightweight Streaming Voice (CTranslate2 + ONNX — NO PyTorch!) ===
+faster-whisper>=1.1.0
+onnxruntime>=1.20.0
+piper-tts>=1.2.0
+edge-tts>=7.0.0
+sounddevice>=0.5.1
+numpy>=1.26.4,<2.3
+av>=14.0.0
+
+# === Desktop HUD (Qt6 Wayland-native) & Browser/Vision ===
+PySide6-Essentials>=6.8.0
+Pillow>=11.0.0
+playwright>=1.49.0
+
+# === Telegram 24/7 Bridge ===
+aiogram>=3.15.0

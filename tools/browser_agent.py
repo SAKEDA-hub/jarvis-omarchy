@@ -1,0 +1,366 @@
+"""Playwright browser automation for Omarchy Linux (connects to Chromium/Brave CDP or system browser)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import urllib.parse
+from typing import Any
+
+from tools.base import ToolContext, ToolResult, tool
+
+log = logging.getLogger("jarvis.tools.browser")
+
+SITE_SHORTCUTS: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "ютуб": "https://www.youtube.com",
+    "ютьюб": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "гугл": "https://www.google.com",
+    "яндекс": "https://ya.ru",
+    "yandex": "https://ya.ru",
+    "github": "https://github.com",
+    "гитхаб": "https://github.com",
+    "wikipedia": "https://ru.wikipedia.org",
+    "википедия": "https://ru.wikipedia.org",
+    "chatgpt": "https://chatgpt.com",
+    "gmail": "https://mail.google.com",
+    "почта": "https://mail.google.com",
+    "вк": "https://vk.com",
+    "vk": "https://vk.com",
+    "twitch": "https://www.twitch.tv",
+    "твич": "https://www.twitch.tv",
+    "archwiki": "https://wiki.archlinux.org",
+    "omarchy": "https://omarchy.org",
+}
+
+
+class BrowserManager:
+    def __init__(self) -> None:
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
+        self._is_cdp: bool = False
+
+    @staticmethod
+    def _detect_linux_browser(configured: str) -> str | None:
+        if configured and shutil.which(configured):
+            return configured
+        for binary in ("chromium", "brave", "google-chrome-stable", "google-chrome"):
+            found = shutil.which(binary)
+            if found:
+                return found
+        return None
+
+    async def ensure_page(self, ctx: ToolContext) -> Any:
+        from playwright.async_api import async_playwright
+
+        if self._page is not None and not self._page.is_closed():
+            return self._page
+        if self._pw is None:
+            self._pw = await async_playwright().start()
+
+        cfg = ctx.settings.browser
+        if self._context is None:
+            if cfg.cdp_url:
+                try:
+                    self._browser = await self._pw.chromium.connect_over_cdp(cfg.cdp_url, timeout=1500)
+                    self._is_cdp = True
+                    self._context = (
+                        self._browser.contexts[0]
+                        if self._browser.contexts
+                        else await self._browser.new_context()
+                    )
+                    log.info("Attached to active Omarchy browser via CDP (%s)", cfg.cdp_url)
+                except Exception:
+                    self._is_cdp = False
+
+            if self._context is None:
+                profile_dir = ctx.settings.resolve_path("data/browser_profile")
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                exe = self._detect_linux_browser(cfg.executable_path)
+                launch_kwargs: dict[str, Any] = {
+                    "user_data_dir": str(profile_dir),
+                    "headless": cfg.headless,
+                    "viewport": None,
+                    "args": ["--disable-blink-features=AutomationControlled"],
+                }
+                if exe:
+                    launch_kwargs["executable_path"] = exe
+                self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
+                log.info("Launched persistent Chromium profile (%s)", exe or "playwright")
+
+        pages = self._context.pages
+        self._page = pages[-1] if pages else await self._context.new_page()
+        self._page.set_default_timeout(cfg.default_timeout_ms)
+        return self._page
+
+    async def close(self) -> None:
+        try:
+            if self._context and not self._is_cdp:
+                await self._context.close()
+            if self._browser and self._is_cdp:
+                await self._browser.close()
+            if self._pw:
+                await self._pw.stop()
+        except Exception:
+            pass
+        finally:
+            self._page = self._context = self._browser = self._pw = None
+
+
+_browser = BrowserManager()
+
+
+def _normalize_url(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.lower() in SITE_SHORTCUTS:
+        return SITE_SHORTCUTS[cleaned.lower()]
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    if "." in cleaned and " " not in cleaned:
+        return "https://" + cleaned
+    return f"https://www.google.com/search?q={urllib.parse.quote_plus(cleaned)}"
+
+
+def _open_url_in_system_browser(url: str) -> bool:
+    """Open URL instantaneously (~20ms) in the user's real Omarchy browser session."""
+    cmd = f"xdg-open '{url}'"
+    if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        rc = subprocess.run(["hyprctl", "dispatch", "exec", cmd], capture_output=True, timeout=3.0).returncode
+        if rc == 0:
+            return True
+    if shutil.which("xdg-open"):
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    return False
+
+
+@tool(
+    name="browser_open_url",
+    description="Открыть любой сайт или URL в Chromium/браузере Omarchy.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "URL или название сайта"},
+            "new_tab": {"type": "boolean"},
+        },
+        "required": ["url"],
+    },
+    category="browser",
+)
+async def browser_open_url(ctx: ToolContext, url: str, new_tab: bool = False) -> ToolResult:
+    target = _normalize_url(url)
+    # Use instant native browser launch (~20ms) unless an interactive Playwright session is already active
+    if _browser._page is None and _open_url_in_system_browser(target):
+        return ToolResult(ok=True, message=f"Открываю {url}.", spoken_hint=f"Открываю {url}.")
+    page = await _browser.ensure_page(ctx)
+    if new_tab:
+        page = await _browser._context.new_page()
+        _browser._page = page
+    await page.goto(target, wait_until="domcontentloaded")
+    await page.bring_to_front()
+    return ToolResult(ok=True, message=f"Открыто: {await page.title() or target}")
+
+
+@tool(
+    name="browser_search",
+    description="Поиск в браузере через Google, YouTube, Яндекс, Википедию или GitHub.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "engine": {"type": "string", "enum": ["google", "youtube", "yandex", "wikipedia", "github"]},
+        },
+        "required": ["query"],
+    },
+    category="browser",
+)
+async def browser_search(ctx: ToolContext, query: str, engine: str = "google") -> ToolResult:
+    q = urllib.parse.quote_plus(query.strip())
+    templates = {
+        "google": f"https://www.google.com/search?q={q}",
+        "youtube": f"https://www.youtube.com/results?search_query={q}",
+        "yandex": f"https://ya.ru/search/?text={q}",
+        "wikipedia": f"https://ru.wikipedia.org/w/index.php?search={q}",
+        "github": f"https://github.com/search?q={q}",
+    }
+    target = templates.get(engine.lower(), templates["google"])
+    if _browser._page is None and _open_url_in_system_browser(target):
+        return ToolResult(ok=True, message=f"Ищу «{query}» в {engine}.", spoken_hint=f"Ищу {query}.")
+    page = await _browser.ensure_page(ctx)
+    await page.goto(target, wait_until="domcontentloaded")
+    await page.bring_to_front()
+    return ToolResult(ok=True, message=f"Выполнен поиск «{query}» в {engine}.")
+
+
+@tool(
+    name="browser_click",
+    description="Кликнуть по ссылке или кнопке на веб-странице по тексту или CSS-селектору.",
+    parameters={
+        "type": "object",
+        "properties": {"target": {"type": "string"}},
+        "required": ["target"],
+    },
+    category="browser",
+)
+async def browser_click(ctx: ToolContext, target: str) -> ToolResult:
+    page = await _browser.ensure_page(ctx)
+    await page.bring_to_front()
+    for strat in (
+        lambda: page.get_by_role("link", name=target).first,
+        lambda: page.get_by_role("button", name=target).first,
+        lambda: page.get_by_text(target, exact=False).first,
+        lambda: page.locator(target).first,
+    ):
+        try:
+            loc = strat()
+            if await loc.count() > 0:
+                await loc.click(timeout=5000)
+                return ToolResult(ok=True, message=f"Нажат элемент «{target}».")
+        except Exception:
+            continue
+    return ToolResult(ok=False, message=f"Элемент «{target}» не найден.")
+
+
+@tool(
+    name="browser_fill",
+    description="Заполнить текстовое поле на странице и опционально отправить Enter.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "field": {"type": "string"},
+            "text": {"type": "string"},
+            "submit": {"type": "boolean"},
+        },
+        "required": ["field", "text"],
+    },
+    category="browser",
+)
+async def browser_fill(ctx: ToolContext, field: str, text: str, submit: bool = False) -> ToolResult:
+    page = await _browser.ensure_page(ctx)
+    for strat in (
+        lambda: page.get_by_placeholder(field).first,
+        lambda: page.get_by_label(field).first,
+        lambda: page.get_by_role("textbox", name=field).first,
+        lambda: page.locator(field).first,
+    ):
+        try:
+            loc = strat()
+            if await loc.count() > 0:
+                await loc.fill(text, timeout=5000)
+                if submit:
+                    await loc.press("Enter")
+                return ToolResult(ok=True, message=f"Поле «{field}» заполнено.")
+        except Exception:
+            continue
+    return ToolResult(ok=False, message=f"Поле «{field}» не найдено.")
+
+
+@tool(
+    name="browser_tabs",
+    description="Управление вкладками браузера: list, new, switch, close, back, forward, reload.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "new", "switch", "close", "back", "forward", "reload"]},
+            "index": {"type": "integer"},
+        },
+        "required": ["action"],
+    },
+    category="browser",
+)
+async def browser_tabs(ctx: ToolContext, action: str, index: int | None = None) -> ToolResult:
+    page = await _browser.ensure_page(ctx)
+    pages = _browser._context.pages
+    if action == "list":
+        lines = [f"{'*' if p == page else ' '} {i}. {await p.title()} — {p.url}" for i, p in enumerate(pages, 1)]
+        return ToolResult(ok=True, message=f"Вкладок: {len(pages)}.", data="\n".join(lines))
+    if action == "new":
+        _browser._page = await _browser._context.new_page()
+        return ToolResult(ok=True, message="Открыта новая вкладка.")
+    if action == "switch":
+        idx = (index or 1) - 1
+        if 0 <= idx < len(pages):
+            _browser._page = pages[idx]
+            await _browser._page.bring_to_front()
+            return ToolResult(ok=True, message=f"Переключено на вкладку {index}.")
+        return ToolResult(ok=False, message=f"Вкладка #{index} не найдена.")
+    if action == "close":
+        target = pages[index - 1] if index and 1 <= index <= len(pages) else page
+        await target.close()
+        rem = _browser._context.pages
+        _browser._page = rem[-1] if rem else None
+        return ToolResult(ok=True, message="Вкладка закрыта.")
+    if action == "back":
+        await page.go_back()
+        return ToolResult(ok=True, message="Переход назад.")
+    if action == "forward":
+        await page.go_forward()
+        return ToolResult(ok=True, message="Переход вперёд.")
+    if action == "reload":
+        await page.reload()
+        return ToolResult(ok=True, message="Страница обновлена.")
+    return ToolResult(ok=False, message=f"Неизвестное действие: {action}")
+
+
+@tool(
+    name="browser_media",
+    description="Управление видео в браузере (YouTube и др.): play_pause, mute, fullscreen, skip_forward, skip_back, play_first_video.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["play_pause", "mute", "fullscreen", "skip_forward", "skip_back", "play_first_video"],
+            }
+        },
+        "required": ["action"],
+    },
+    category="browser",
+)
+async def browser_media(ctx: ToolContext, action: str) -> ToolResult:
+    page = await _browser.ensure_page(ctx)
+    await page.bring_to_front()
+    if action == "play_first_video":
+        loc = page.locator("ytd-video-renderer a#video-title, a#video-title-link").first
+        if await loc.count() > 0:
+            title = (await loc.inner_text()).strip()
+            await loc.click()
+            return ToolResult(ok=True, message=f"Включаю видео: {title}")
+        return ToolResult(ok=False, message="Видео не найдено.")
+    if action == "fullscreen":
+        await page.keyboard.press("f")
+        return ToolResult(ok=True, message="Полноэкранный режим переключён.")
+    js_map = {
+        "play_pause": "const v = document.querySelector('video,audio'); if(v){v.paused?v.play():v.pause(); return v.paused?'paused':'playing';} return 'none';",
+        "mute": "const v = document.querySelector('video,audio'); if(v){v.muted=!v.muted; return v.muted?'muted':'unmuted';} return 'none';",
+        "skip_forward": "const v = document.querySelector('video,audio'); if(v){v.currentTime+=10; return 'ok';} return 'none';",
+        "skip_back": "const v = document.querySelector('video,audio'); if(v){v.currentTime=Math.max(0,v.currentTime-10); return 'ok';} return 'none';",
+    }
+    res = await page.evaluate(f"() => {{ {js_map[action]} }}")
+    return ToolResult(ok=True, message=f"Медиа: {res}.")
+
+
+@tool(
+    name="browser_read_page",
+    description="Прочитать текст текущей открытой вкладки браузера.",
+    parameters={
+        "type": "object",
+        "properties": {"max_chars": {"type": "integer"}},
+        "required": [],
+    },
+    category="browser",
+)
+async def browser_read_page(ctx: ToolContext, max_chars: int = 2500) -> ToolResult:
+    page = await _browser.ensure_page(ctx)
+    text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+    return ToolResult(ok=True, message=f"Страница: {await page.title()}", data=" ".join(text.split())[:max_chars])

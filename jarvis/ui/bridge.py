@@ -1,0 +1,653 @@
+"""Linux/Omarchy thread-safe Qt6 <-> Asyncio bridge with Dynamic Island IPC & hardware telemetry."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import psutil
+from PySide6.QtCore import QObject, Signal
+
+from jarvis.config import Settings, load_settings, save_settings
+from jarvis.core.engine import JarvisCore
+from jarvis.core.safety import PendingConfirmation
+from jarvis.telegram_bridge.bot import TelegramBridge
+from jarvis.ui.island_ipc import IslandIPCBridge
+from jarvis.ui.status_pill import TOOL_LABELS_RU
+from jarvis.voice.pipeline import VoicePipeline
+from jarvis.voice.stt import JarvisSTT
+from jarvis.voice.tts import JarvisTTS, StreamingTTSSession
+
+log = logging.getLogger("jarvis.ui.bridge")
+
+
+def _detect_cpu_label() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text(errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                raw = line.split(":", 1)[1].strip()
+                raw = raw.replace("(R)", "").replace("(TM)", "").replace("CPU", "").split("@")[0].strip()
+                return raw[:26]
+    except Exception:
+        pass
+    return f"Linux CPU ({psutil.cpu_count(logical=True) or 4}T)"
+
+
+def _read_gpu_metrics() -> dict[str, Any]:
+    data = {"gpu_name": "GPU", "gpu_util": 0.0, "gpu_temp": 0, "vram_used_gb": 0.0, "vram_total_gb": 0.0}
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=1.5,
+            ).strip()
+            if out:
+                name, util, temp, vu, vt = [x.strip() for x in out.split(",")]
+                return {
+                    "gpu_name": name.replace("NVIDIA GeForce ", ""),
+                    "gpu_util": float(util),
+                    "gpu_temp": int(float(temp)),
+                    "vram_used_gb": round(float(vu) / 1024.0, 2),
+                    "vram_total_gb": round(float(vt) / 1024.0, 1),
+                }
+        except Exception:
+            pass
+
+    for card in sorted(Path("/sys/class/drm").glob("card[0-9]/device")):
+        busy = card / "gpu_busy_percent"
+        if busy.exists():
+            try:
+                data["gpu_name"] = "AMD / DRM GPU"
+                data["gpu_util"] = float(busy.read_text().strip())
+                v_used = card / "mem_info_vram_used"
+                v_tot = card / "mem_info_vram_total"
+                if v_used.exists() and v_tot.exists():
+                    data["vram_used_gb"] = round(int(v_used.read_text().strip()) / (1024**3), 2)
+                    data["vram_total_gb"] = round(int(v_tot.read_text().strip()) / (1024**3), 1)
+                for hw in (card / "hwmon").glob("hwmon*/temp1_input"):
+                    data["gpu_temp"] = int(hw.read_text().strip()) // 1000
+                    break
+                return data
+            except Exception:
+                pass
+    return data
+
+
+class JarvisDesktopBridge(QObject):
+    state_changed = Signal(str)
+    audio_level = Signal(float)
+    user_text = Signal(str)
+    assistant_chunk = Signal(str)
+    assistant_done = Signal(str)
+    latency_updated = Signal(float, str)
+    telemetry_data = Signal(dict)
+    safety_requested = Signal(str, str, str)
+    safety_cleared = Signal()
+    tool_status = Signal(str, str)
+    tts_engine_changed = Signal(str)
+    tts_muted_changed = Signal(bool)
+    mic_changed = Signal(bool)
+    wake_mode_changed = Signal(bool)
+    show_hud_requested = Signal()
+    toggle_hud_requested = Signal()
+    shutdown_requested = Signal()
+    ready = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        enable_voice: bool = True,
+        enable_telegram: bool = True,
+        silent_start: bool = False,
+    ) -> None:
+        super().__init__()
+        self._enable_voice = enable_voice
+        self._enable_telegram = enable_telegram
+        self._silent_start = silent_start
+        self._settings: Settings | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._telemetry_stop = threading.Event()
+        self._telemetry_thread: threading.Thread | None = None
+        self._cpu_label = _detect_cpu_label()
+
+        self._core: JarvisCore | None = None
+        self._stt: JarvisSTT | None = None
+        self._tts: JarvisTTS | None = None
+        self._pipeline: VoicePipeline | None = None
+        self._telegram: TelegramBridge | None = None
+        self._island: IslandIPCBridge | None = None
+        self._active_text_task: asyncio.Task[Any] | None = None
+        self._active_text_tts: StreamingTTSSession | None = None
+        self._wake_retract_handle: asyncio.TimerHandle | None = None
+        self._pending_confirm_id: str | None = None
+        self._current_hud_state = "STANDBY"
+        self._tts_muted = False
+        self._shutting_down = False
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run_loop, name="jarvis_async", daemon=True)
+        self._thread.start()
+        self._telemetry_thread = threading.Thread(
+            target=self._poll_telemetry, name="jarvis_hw_telemetry", daemon=True
+        )
+        self._telemetry_thread.start()
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._bootstrap_async())
+            loop.run_forever()
+        except Exception as exc:
+            log.error("Async runtime error: %s", exc, exc_info=True)
+        finally:
+            try:
+                loop.run_until_complete(self._cleanup_async())
+            except Exception:
+                pass
+            loop.close()
+
+    def _idle_status_text(self) -> str:
+        if self._stt and self._stt.is_muted:
+            return "Микрофон выключен"
+        s = self._settings
+        if s and s.assistant.require_wake_word:
+            wk = (s.assistant.wake_words[0] if s.assistant.wake_words else "Джарвис").capitalize()
+            return f"Жду команду «{wk}», сэр."
+        return "Готов к работе, сэр."
+
+    def _emit_state(self, state: str, *, drop_down: bool | None = None, status: str | None = None) -> None:
+        st = state.upper()
+        self._current_hud_state = st
+        self.state_changed.emit(st)
+        if self._island is None:
+            return
+        if status is None:
+            status = {
+                "LISTENING": "Слушаю вас, сэр…",
+                "PROCESSING": "Думаю над ответом…",
+                "SPEAKING": "Отвечаю…",
+                "CONFIRM": "Требуется подтверждение",
+                "MUTED": "Микрофон выключен",
+                "STANDBY": self._idle_status_text(),
+            }.get(st, self._idle_status_text())
+        computed_drop = drop_down if drop_down is not None else (st == "LISTENING")
+        self._island.update(
+            hud_state=st,
+            drop_down=computed_drop,
+            status=status,
+            mic_muted=bool(self._stt and self._stt.is_muted),
+            wake_word=bool(self._settings.assistant.require_wake_word) if self._settings else True,
+        )
+
+    def _emit_audio_level(self, lvl: float) -> None:
+        self.audio_level.emit(lvl)
+        if self._island is not None:
+            self._island.update_audio_level(lvl)
+
+    def _schedule_wake_retract(self, delay_sec: float = 12.0) -> None:
+        if self._loop is None or self._loop.is_closed():
+            return
+        if self._wake_retract_handle is not None:
+            self._wake_retract_handle.cancel()
+
+        def _retract() -> None:
+            self._wake_retract_handle = None
+            if self._current_hud_state == "LISTENING" and not (self._tts and self._tts.is_playing()):
+                self._emit_state("MUTED" if (self._stt and self._stt.is_muted) else "STANDBY", drop_down=False)
+
+        self._wake_retract_handle = self._loop.call_later(max(3.0, delay_sec), _retract)
+
+    async def _bootstrap_async(self) -> None:
+        self._island = IslandIPCBridge(self._handle_ipc_command)
+        await self._island.start_server()
+        self._emit_state("PROCESSING", drop_down=False, status="Запуск нейросети…")
+
+        self._settings = load_settings()
+        self._core = JarvisCore(self._settings)
+        self._core.on_tool_status = self._on_tool_status
+        await self._core.init()
+
+        self._stt = JarvisSTT(self._settings.stt, groq_api_key=self._settings.groq_api_key)
+        self._tts = JarvisTTS(self._settings)
+        self._tts.on_audio_level = self._emit_audio_level
+        self._tts.on_speaking_change = self._on_tts_speaking_change
+        self.tts_engine_changed.emit(self._tts.engine_name)
+        self.wake_mode_changed.emit(self._settings.assistant.require_wake_word)
+
+        self._core.safety.register_notifier(self._on_safety_requested)
+
+        self._telegram = TelegramBridge(core=self._core, stt=self._stt, tts=self._tts)
+        if self._enable_telegram:
+            await self._telegram.start()
+
+        if self._enable_voice:
+            self._pipeline = VoicePipeline(
+                core=self._core,
+                stt=self._stt,
+                tts=self._tts,
+                on_state=self._on_pipeline_state,
+                on_user_text=lambda txt: self.user_text.emit(txt),
+                on_assistant_chunk=lambda ch: self.assistant_chunk.emit(ch),
+                on_assistant_done=self._on_pipeline_assistant_done,
+                on_latency=lambda ms, tier: self.latency_updated.emit(ms, tier),
+                on_audio_level=self._emit_audio_level,
+                on_wake_triggered=self._on_wake_triggered,
+            )
+            self._pipeline.start(asyncio.get_running_loop())
+            self.mic_changed.emit(True)
+        else:
+            self.mic_changed.emit(False)
+
+        greeting = (
+            f"Системы Omarchy в норме, {self._settings.assistant.user_title}."
+            if self._settings.assistant.use_sir
+            else "Системы Omarchy в норме."
+        )
+        self.ready.emit(greeting)
+        self._island.publish_online(
+            wake_word=self._settings.assistant.require_wake_word,
+            mic_muted=bool(self._stt and self._stt.is_muted) or not self._enable_voice,
+        )
+        self._emit_state("STANDBY" if self._enable_voice else "MUTED", drop_down=False)
+        if self._enable_voice and self._tts and not self._silent_start:
+            await self._tts.speak_text_async(greeting)
+
+    def _on_tool_status(self, phase: str, name: str) -> None:
+        self.tool_status.emit(phase, name)
+        if self._island is None:
+            return
+        if phase == "start":
+            label = TOOL_LABELS_RU.get(name, name)
+            self._island.update(hud_state="PROCESSING", drop_down=False, status=f"{label}…")
+
+    def _on_pipeline_state(self, state: str) -> None:
+        st = state.upper()
+        self._emit_state(st, drop_down=(st == "LISTENING"))
+        if st == "LISTENING" and self._settings:
+            self._schedule_wake_retract(float(self._settings.assistant.conversation_window_sec or 12))
+
+    def _on_wake_triggered(self, ack_text: str) -> None:
+        self.assistant_done.emit(ack_text)
+        if self._island is not None:
+            self._island.update(hud_state="LISTENING", drop_down=True, status=ack_text)
+        if self._settings:
+            self._schedule_wake_retract(float(self._settings.assistant.conversation_window_sec or 12))
+
+    def _on_pipeline_assistant_done(self, full_text: str) -> None:
+        self.assistant_done.emit(full_text)
+        if self._island is not None:
+            self._island.update(last_reply=full_text, mark_done=True)
+
+    async def _handle_ipc_command(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = str(req.get("cmd", "")).strip().lower()
+        if cmd == "ping":
+            return {"ok": True, "alive": True}
+        if cmd == "status":
+            return {"ok": True, "state": self._island.snapshot() if self._island else {}}
+        if cmd == "ptt":
+            self.trigger_ptt()
+            return {"ok": True, "action": "ptt"}
+        if cmd in ("stop", "quiet", "abort"):
+            stopped = self.stop_response(clear_pending=(cmd == "abort"))
+            return {"ok": True, "action": cmd, "stopped": stopped}
+        if cmd == "confirm":
+            self.confirm_pending()
+            return {"ok": True, "action": "confirm"}
+        if cmd == "cancel":
+            self.cancel_pending()
+            return {"ok": True, "action": "cancel"}
+        if cmd == "wake":
+            enabled = self.toggle_wake_word()
+            return {"ok": True, "wake_word": enabled}
+        if cmd == "mic":
+            self.toggle_mic()
+            return {"ok": True, "mic_muted": bool(self._stt and self._stt.is_muted)}
+        if cmd in ("show-hud", "hud"):
+            self.show_hud_requested.emit()
+            return {"ok": True, "action": "show-hud"}
+        if cmd in ("toggle-hud", "toggle"):
+            self.toggle_hud_requested.emit()
+            return {"ok": True, "action": "toggle-hud"}
+        if cmd == "shutdown":
+            self.shutdown_requested.emit()
+            return {"ok": True, "action": "shutdown"}
+        return {"ok": False, "error": f"unknown_command:{cmd}"}
+
+    def trigger_ptt(self) -> None:
+        """Immediately wake Jarvis (bypassing wake-word wait for 12s) and drop down Dynamic Island."""
+        if self._stt and self._stt.is_muted:
+            self._stt.set_muted(False)
+            self.mic_changed.emit(True)
+        if self._tts and self._tts.is_playing():
+            self.stop_response()
+        if self._core is not None:
+            win = max(10, int(self._settings.assistant.conversation_window_sec)) if self._settings else 12
+            self._core.trigger_wake_window(win)
+        self._emit_state("LISTENING", drop_down=True, status="Слушаю вас, сэр…")
+        if self._loop and not self._loop.is_closed():
+            win = float(self._settings.assistant.conversation_window_sec or 12) if self._settings else 12.0
+            self._loop.call_soon_threadsafe(self._schedule_wake_retract, win)
+
+    def toggle_wake_word(self) -> bool:
+        s = self._settings or load_settings()
+        self._settings = s
+        s.assistant.require_wake_word = not s.assistant.require_wake_word
+        save_settings(s)
+        enabled = s.assistant.require_wake_word
+        if self._core and enabled:
+            self._core.reset_wake_window()
+        self.wake_mode_changed.emit(enabled)
+        if self._island is not None:
+            self._island.update(wake_word=enabled, status=self._idle_status_text())
+        return enabled
+
+    def get_settings_snapshot(self) -> dict[str, Any]:
+        s = self._settings or load_settings()
+        return {
+            "theme": s.ui.theme,
+            "opacity": s.ui.opacity,
+            "always_on_top": s.ui.always_on_top,
+            "require_wake_word": s.assistant.require_wake_word,
+            "wake_word": s.assistant.wake_words[0] if s.assistant.wake_words else "джарвис",
+            "conversation_window_sec": s.assistant.conversation_window_sec,
+            "user_title": s.assistant.user_title if s.assistant.use_sir else "",
+            "tts_engine": self._tts.engine_name if self._tts else s.tts.engine,
+            "speech_speed": round(1.0 / max(0.65, s.tts.piper.length_scale), 2),
+            "stt_backend": s.stt.backend,
+            "stt_model": s.stt.model,
+            "cpu_label": self._cpu_label,
+        }
+
+    def apply_customization(self, cfg: dict[str, Any]) -> None:
+        s = self._settings or load_settings()
+        self._settings = s
+        if "theme" in cfg:
+            s.ui.theme = cfg["theme"]
+        if "opacity" in cfg:
+            s.ui.opacity = max(65, min(100, int(cfg["opacity"])))
+        if "always_on_top" in cfg:
+            s.ui.always_on_top = bool(cfg["always_on_top"])
+        if "require_wake_word" in cfg:
+            s.assistant.require_wake_word = bool(cfg["require_wake_word"])
+        if "wake_word" in cfg:
+            w = str(cfg["wake_word"]).strip().lower() or "джарвис"
+            s.assistant.wake_words = [w] if w == "jarvis" else [w, "jarvis"]
+        if "conversation_window_sec" in cfg:
+            s.assistant.conversation_window_sec = max(0, min(60, int(cfg["conversation_window_sec"])))
+        if "user_title" in cfg:
+            title = str(cfg["user_title"]).strip()
+            s.assistant.use_sir = bool(title)
+            s.assistant.user_title = title or "сэр"
+        if "speech_speed" in cfg:
+            length_scale = round(1.0 / max(0.75, min(1.4, float(cfg["speech_speed"]))), 2)
+            if self._tts:
+                self._tts.update_speech_speed(length_scale)
+            else:
+                s.tts.piper.length_scale = length_scale
+        if "stt_backend" in cfg and cfg["stt_backend"] in {"local", "groq"}:
+            s.stt.backend = cfg["stt_backend"]
+        if "stt_model" in cfg and cfg["stt_model"] in {"tiny", "base", "small"}:
+            s.stt.model = cfg["stt_model"]
+        if self._core:
+            self._core.apply_settings_update()
+        save_settings(s)
+        self.wake_mode_changed.emit(s.assistant.require_wake_word)
+        if self._island is not None:
+            self._island.update(wake_word=s.assistant.require_wake_word, status=self._idle_status_text())
+
+    def speak_test_phrase(self) -> None:
+        if self._tts is None or self._loop is None or self._loop.is_closed():
+            return
+        s = self._settings or load_settings()
+        phrase = (
+            f"Настройки применены, {s.assistant.user_title}."
+            if s.assistant.use_sir
+            else "Настройки применены."
+        )
+        asyncio.run_coroutine_threadsafe(self._tts.speak_text_async(phrase), self._loop)
+
+    def _on_tts_speaking_change(self, speaking: bool) -> None:
+        if speaking:
+            self._emit_state("SPEAKING", drop_down=False)
+        elif self._core and self._core.safety.has_pending:
+            self._emit_state("CONFIRM", drop_down=False)
+        elif self._stt and self._stt.is_muted:
+            self._emit_state("MUTED", drop_down=False)
+        else:
+            self._emit_state("STANDBY", drop_down=False)
+
+    async def _on_safety_requested(self, item: PendingConfirmation) -> None:
+        self._pending_confirm_id = item.confirm_id
+        self._emit_state("CONFIRM", drop_down=False, status=f"Подтвердите: {item.action}")
+        if self._island is not None:
+            self._island.update(
+                hud_state="CONFIRM",
+                drop_down=False,
+                pending={"id": item.confirm_id, "description": item.details},
+            )
+        self.safety_requested.emit(item.confirm_id, item.action, item.details)
+
+    def send_text(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned or self._loop is None or self._loop.is_closed():
+            return
+        self.user_text.emit(cleaned)
+        asyncio.run_coroutine_threadsafe(self._spawn_text_task(cleaned), self._loop)
+
+    async def _spawn_text_task(self, text: str) -> None:
+        if self._active_text_task and not self._active_text_task.done():
+            self._active_text_task.cancel()
+        if self._active_text_tts is not None:
+            self._active_text_tts.abort()
+        self._active_text_task = asyncio.create_task(self._handle_text_async(text))
+
+    async def _handle_text_async(self, text: str) -> None:
+        if self._core is None:
+            return
+        t0 = time.perf_counter()
+        self._emit_state("PROCESSING", drop_down=False)
+        session = self._tts.start_streaming_session(t0=t0) if (self._tts and not self._tts_muted) else None
+        self._active_text_tts = session
+
+        def _on_chunk(delta: str) -> None:
+            self.assistant_chunk.emit(delta)
+            if session is not None:
+                session.push(delta)
+
+        try:
+            resp = await self._core.handle_input(
+                text, source="pc_text", channel="voice", on_text_chunk=_on_chunk
+            )
+            if session is not None:
+                session.finish()
+                await session.wait_first_audio_or_done(timeout=8.0)
+            if resp.text:
+                self.assistant_done.emit(resp.text)
+                if self._island is not None:
+                    self._island.update(last_reply=resp.text, mark_done=True)
+            if resp.handled_safety:
+                self._clear_pending_state()
+            ms = (
+                session.first_audio_ms
+                if (session and session.first_audio_ms is not None)
+                else (resp.metrics.llm_total_ms or round((time.perf_counter() - t0) * 1000.0, 1))
+            )
+            self.latency_updated.emit(float(ms), resp.tier)
+            if session is None:
+                self._emit_state("MUTED" if (self._stt and self._stt.is_muted) else "STANDBY", drop_down=False)
+        except asyncio.CancelledError:
+            if session is not None:
+                session.abort()
+            if self._tts:
+                self._tts.stop()
+            self._emit_state("MUTED" if (self._stt and self._stt.is_muted) else "STANDBY", drop_down=False)
+        except Exception as exc:
+            if session is not None:
+                session.abort()
+            self.assistant_done.emit(f"Ошибка: {exc}")
+            self._emit_state("STANDBY", drop_down=False)
+        finally:
+            if self._active_text_tts is session:
+                self._active_text_tts = None
+            if self._active_text_task is asyncio.current_task():
+                self._active_text_task = None
+
+    def _clear_pending_state(self) -> None:
+        self._pending_confirm_id = None
+        self.safety_cleared.emit()
+        if self._island is not None:
+            self._island.update(pending=None)
+
+    def resolve_safety(self, confirm_id: str, approved: bool) -> None:
+        if self._core is None or self._loop is None:
+            return
+
+        def _do() -> None:
+            if self._core:
+                self._core.safety.resolve(confirm_id, approved, by="desktop_hud")
+            self._clear_pending_state()
+            self._emit_state("STANDBY", drop_down=False)
+
+        self._loop.call_soon_threadsafe(_do)
+
+    def confirm_pending(self) -> None:
+        if self._pending_confirm_id:
+            self.resolve_safety(self._pending_confirm_id, True)
+
+    def cancel_pending(self) -> None:
+        if self._pending_confirm_id:
+            self.resolve_safety(self._pending_confirm_id, False)
+
+    def toggle_mic(self) -> None:
+        if self._stt is None:
+            return
+        new_muted = not self._stt.is_muted
+        self._stt.set_muted(new_muted)
+        self.mic_changed.emit(not new_muted)
+        if not (self._tts and self._tts.is_playing()):
+            self._emit_state("MUTED" if new_muted else "STANDBY", drop_down=False)
+        elif self._island is not None:
+            self._island.update(mic_muted=new_muted)
+
+    def toggle_tts_mute(self) -> None:
+        self._tts_muted = not self._tts_muted
+        if self._tts_muted and self._tts and self._tts.is_playing():
+            self._tts.stop()
+        self.tts_muted_changed.emit(self._tts_muted)
+
+    def toggle_tts_engine(self) -> None:
+        if self._tts is None:
+            return
+        target = "edge" if self._tts.engine_name == "piper" else "piper"
+        threading.Thread(target=self._switch_tts_worker, args=(target,), daemon=True).start()
+
+    def _switch_tts_worker(self, target: str) -> None:
+        if self._tts is None:
+            return
+        try:
+            self._tts.switch_engine(target)
+            self.tts_engine_changed.emit(self._tts.engine_name)
+        except Exception as exc:
+            log.error("TTS switch failed: %s", exc)
+
+    def interrupt_or_toggle(self) -> None:
+        if self._current_hud_state in ("PROCESSING", "SPEAKING") or (self._tts and self._tts.is_playing()):
+            self.stop_response()
+            return
+        self.toggle_mic()
+
+    def stop_response(self, *, clear_pending: bool = False) -> bool:
+        """Immediately stop Jarvis while thinking, calling tools, or speaking an answer."""
+        stopped = False
+        if self._pipeline is not None:
+            stopped = self._pipeline.abort_active() or stopped
+        if self._active_text_tts is not None:
+            self._active_text_tts.abort()
+            stopped = True
+        if self._loop and not self._loop.is_closed():
+            if self._active_text_task and not self._active_text_task.done():
+                self._loop.call_soon_threadsafe(self._active_text_task.cancel)
+                stopped = True
+            if self._wake_retract_handle is not None:
+                self._loop.call_soon_threadsafe(self._wake_retract_handle.cancel)
+        if self._tts and self._tts.is_playing():
+            self._tts.stop()
+            stopped = True
+        if clear_pending and self._pending_confirm_id:
+            self.cancel_pending()
+        if self._core is not None:
+            self._core.reset_wake_window()
+        next_state = "MUTED" if (self._stt and self._stt.is_muted) else "STANDBY"
+        self._emit_state(next_state, drop_down=False, status="Ответ остановлен.")
+        return stopped
+
+    def stop_speaking(self) -> None:
+        """Backward-compatible alias that performs a full immediate stop."""
+        self.stop_response()
+
+    def _poll_telemetry(self) -> None:
+        psutil.cpu_percent(interval=None)
+        while not self._telemetry_stop.is_set():
+            try:
+                cpu = float(psutil.cpu_percent(interval=None))
+                vm = psutil.virtual_memory()
+                disk_path = "/" if Path("/").exists() else "C:\\"
+                disk = psutil.disk_usage(disk_path)
+                gpu = _read_gpu_metrics()
+                batt = psutil.sensors_battery()
+                payload: dict[str, Any] = {
+                    "cpu_label": self._cpu_label,
+                    "cpu_pct": round(cpu, 1),
+                    "ram_pct": round(vm.percent, 1),
+                    "ram_used_gb": round(vm.used / (1024**3), 1),
+                    "ram_total_gb": round(vm.total / (1024**3), 1),
+                    "disk_free_gb": round(disk.free / (1024**3), 1),
+                    "battery_pct": round(batt.percent) if batt is not None else None,
+                    **gpu,
+                }
+                self.telemetry_data.emit(payload)
+            except Exception:
+                pass
+            self._telemetry_stop.wait(2.5)
+
+    async def _cleanup_async(self) -> None:
+        if self._active_text_task and not self._active_text_task.done():
+            self._active_text_task.cancel()
+        if self._pipeline:
+            self._pipeline.stop()
+        if self._telegram:
+            await self._telegram.stop()
+        if self._tts:
+            self._tts.shutdown()
+        if self._core:
+            await self._core.shutdown()
+        if self._island:
+            await self._island.stop_server()
+
+    def shutdown(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._telemetry_stop.set()
+        if self._island is not None:
+            self._island.publish_offline()
+        if self._tts is not None:
+            self._tts.stop()
+        if self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)

@@ -1,0 +1,80 @@
+assistant:
+  name: Д.Ж.А.Р.В.И.С.
+  language: ru
+  use_sir: true
+  user_title: сэр
+  wake_words:
+  - джарвис
+  - jarvis
+  require_wake_word: true
+  conversation_window_sec: 12
+  wake_reply: Слушаю, сэр.
+  max_history_messages: 10
+  max_tool_steps: 5
+ui:
+  theme: cyan
+  opacity: 94
+  always_on_top: false
+  target_fps: 30
+llm:
+  tier1_provider: gemini
+  groq_fast_model: openai/gpt-oss-120b
+  groq_router_model: openai/gpt-oss-120b
+  gemini_fast_model: gemini-3.5-flash-lite
+  tier2_model: gemini-3.5-flash-lite
+  vision_model: gemini-3.5-flash-lite
+  gemini_vertexai: 'false'
+  temperature: 0.25
+stt:
+  backend: local
+  model: base
+  language: ru
+  device: auto
+  compute_type: auto
+  post_speech_silence_sec: 0.35
+  vad_threshold: 0.46
+  barge_in: false
+  beam_size: 1
+tts:
+  engine: piper
+  edge:
+    voice: ru-RU-DmitryNeural
+    pitch: -6Hz
+    rate: +12%
+    volume: +0%
+  piper:
+    model_name: ru_RU-dmitri-medium
+    model_path: models/piper/ru_RU-dmitri-medium.onnx
+    config_path: models/piper/ru_RU-dmitri-medium.onnx.json
+    length_scale: 0.9
+    noise_scale: 0.55
+    noise_w: 0.7
+browser:
+  headless: false
+  cdp_url: http://127.0.0.1:9222
+  executable_path: ''
+  default_timeout_ms: 12000
+safety:
+  confirmation_timeout_sec: 45
+  confirm_words:
+  - подтверждаю
+  - да
+  - разрешаю
+  - выполняй
+  - ок
+  - confirm
+  cancel_words:
+  - отмена
+  - нет
+  - стой
+  - отбой
+  - cancel
+memory:
+  db_path: data/jarvis_memory.db
+telegram:
+  enabled: true
+  reply_with_voice_to_voice: true
+  send_typing_action: true
+logging:
+  level: INFO
+  file_path: logs/jarvis.log

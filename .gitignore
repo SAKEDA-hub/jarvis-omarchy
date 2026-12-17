@@ -1,0 +1,31 @@
+# Secrets & local environment (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Runtime data, logs, downloaded AI/TTS models
+data/
+logs/
+models/
+*.log
+*.db
+*.sqlite3
+*.ipc
+*.json.tmp
+
+# Media & temp artifacts
+*.wav
+*.mp3
+*.ogg
+*.png
+!assets/*.png

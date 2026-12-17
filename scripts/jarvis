@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CTL="$PROJECT_DIR/scripts/jarvis-ctl"
+PY="$PROJECT_DIR/.venv/bin/python"
+ENTRY="$PROJECT_DIR/run_jarvis_desktop.py"
+LOG_DIR="$PROJECT_DIR/logs"
+mkdir -p "$LOG_DIR"
+
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+
+ACTION="${1:-hud}"
+shift || true
+
+is_running() {
+  "$CTL" ping >/dev/null 2>&1
+}
+
+launch_detached() {
+  cd "$PROJECT_DIR"
+  if command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --user --no-block --collect \
+      --unit="jarvis-omarchy-$(date +%s)-$$" \
+      --working-directory="$PROJECT_DIR" \
+      --setenv="QT_QPA_PLATFORM=${QT_QPA_PLATFORM}" \
+      --setenv="WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}" \
+      --setenv="XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+      --setenv="HYPRLAND_INSTANCE_SIGNATURE=${HYPRLAND_INSTANCE_SIGNATURE:-}" \
+      /usr/bin/bash -c "exec \"$PY\" \"$ENTRY\" \"\$@\" >> \"$LOG_DIR/daemon.log\" 2>&1" -- "$@" >/dev/null 2>&1
+  else
+    setsid -f "$PY" "$ENTRY" "$@" >> "$LOG_DIR/daemon.log" 2>&1 < /dev/null
+  fi
+}
+
+case "$ACTION" in
+  daemon-bg|background|bg)
+    if is_running; then
+      exit 0
+    fi
+    launch_detached --background "$@"
+    ;;
+  hud|detach|show)
+    if is_running; then
+      "$CTL" show-hud >/dev/null 2>&1 || true
+      exit 0
+    fi
+    launch_detached "$@"
+    ;;
+  toggle|toggle-hud)
+    if is_running; then
+      "$CTL" toggle-hud >/dev/null 2>&1 || true
+      exit 0
+    fi
+    launch_detached "$@"
+    ;;
+  stop|quiet|abort|ptt|wake|mic|confirm|cancel|shutdown|status)
+    exec "$CTL" "$ACTION" "$@"
+    ;;
+  *)
+    cd "$PROJECT_DIR"
+    exec "$PY" "$ENTRY" "$ACTION" "$@"
+    ;;
+esac

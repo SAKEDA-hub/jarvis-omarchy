@@ -1,0 +1,212 @@
+"""Ultra-low-latency 2-stage router for Omarchy Linux (Hyprland workspaces, wpctl, grim, apps, T1/T2)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from tools.browser_agent import SITE_SHORTCUTS
+from tools.system_control import APP_ALIASES, _clean_app_query, _resolve_alias
+
+
+@dataclass
+class RouteDecision:
+    tier: str  # "T0_INSTANT" | "T1_FAST" | "T2_SMART"
+    reason: str
+    fast_tool: str | None = None
+    fast_args: dict[str, Any] = field(default_factory=dict)
+    fast_reply: str | None = None
+    direct_reply: str | None = None
+
+
+_VISION_PATTERNS = re.compile(
+    r"(что\s+(сейчас\s+)?на\s+экране|посмотри\s+на\s+экран|проанализируй\s+экран|"
+    r"найди\s+на\s+экране|нажми\s+на\s+(кнопку|иконку|значок)|кликни\s+на|"
+    r"что\s+за\s+ошибка|прочитай\s+с\s+экрана|видишь\s+на\s+экране)",
+    re.IGNORECASE,
+)
+
+_COMPLEX_PATTERNS = re.compile(
+    r"(напиши\s+(код|скрипт|программу|функцию|класс|статью|письмо)|"
+    r"исправь\s+(баг|ошибку|код)|отрефактори|спроектируй|архитектур|"
+    r"проанализируй|сравни\s+подробно|объясни\s+(подробно|детально|как\s+работает)|"
+    r"составь\s+(план|таблицу|отчёт|стратегию)|реши\s+задачу|переведи\s+текст)",
+    re.IGNORECASE,
+)
+
+_FILLER_PREFIX = re.compile(r"^(?:пожалуйста|можешь|давай|ну-ка|быстро|сейчас)\s+", re.IGNORECASE)
+_FILLER_SUFFIX = re.compile(r"\s+(?:пожалуйста|сейчас|быстро|мне)$", re.IGNORECASE)
+
+_KEY_MAP = {
+    "энтер": "enter", "enter": "enter", "эскейп": "escape", "escape": "escape",
+    "пробел": "space", "таб": "tab", "скопируй": "ctrl+c", "вставь": "ctrl+v",
+    "отмени действие": "ctrl+z", "переключи окно": "alt+tab",
+}
+
+_MONTHS_RU = (
+    "", "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+)
+
+
+class CommandRouter:
+    def __init__(self, use_sir: bool = True, user_title: str = "сэр") -> None:
+        self.update_persona(use_sir=use_sir, user_title=user_title)
+
+    def update_persona(self, *, use_sir: bool, user_title: str) -> None:
+        self.sir_suffix = f", {user_title}." if (use_sir and user_title) else "."
+
+    def route(self, text: str) -> RouteDecision:
+        cleaned = text.strip()
+        lower = re.sub(r"[?!.,]+$", "", cleaned.lower()).strip()
+        lower = _FILLER_PREFIX.sub("", lower).strip()
+        lower = _FILLER_SUFFIX.sub("", lower).strip()
+
+        # 0. Clock & Date (< 1 ms)
+        if re.fullmatch(r"(который\s+час|сколько\s+(сейчас\s+)?времен[ия]|скажи\s+время)", lower):
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_time",
+                direct_reply=f"Сейчас {datetime.now():%H:%M}{self.sir_suffix}",
+            )
+        if re.fullmatch(r"(какое\s+сегодня\s+число|какая\s+сегодня\s+дата|сегодняшняя\s+дата)", lower):
+            now = datetime.now()
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_date",
+                direct_reply=f"Сегодня {now.day} {_MONTHS_RU[now.month]} {now.year} года{self.sir_suffix}",
+            )
+
+        # 1. Hyprland workspaces & layout (< 1 ms)
+        m_ws = re.fullmatch(r"(?:переключи(?:сь)?\s+на\s+)?(?:воркспейс|рабочий\s+стол|экран)\s+(\d{1,2})", lower)
+        if m_ws:
+            ws = int(m_ws.group(1))
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_hypr_workspace",
+                fast_tool="hyprland_control",
+                fast_args={"action": "switch_workspace", "workspace": ws},
+                fast_reply=f"Рабочее пространство {ws}{self.sir_suffix}",
+            )
+        if re.fullmatch(r"(сделай\s+окно\s+)?плавающим|плавающий\s+режим", lower):
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_hypr_float",
+                fast_tool="hyprland_control",
+                fast_args={"action": "toggle_floating"},
+                fast_reply=f"Плавающий режим переключён{self.sir_suffix}",
+            )
+        if re.fullmatch(r"(на\s+весь\s+экран|полный\s+экран)", lower):
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_hypr_fullscreen",
+                fast_tool="hyprland_control",
+                fast_args={"action": "toggle_fullscreen"},
+                fast_reply=f"Готово{self.sir_suffix}",
+            )
+
+        # 2. Screenshot
+        if re.fullmatch(r"(сделай\s+)?(скриншот|скрин|снимок\s+экрана)", lower):
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_screenshot",
+                fast_tool="take_screenshot",
+                fast_args={},
+                fast_reply=f"Скриншот готов{self.sir_suffix}",
+            )
+
+        # 3. Volume (PipeWire wpctl)
+        if re.fullmatch(r"(сделай\s+)?(погромче|громче|прибавь\s+(звук|громкость))", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_up", fast_tool="set_volume", fast_args={"action": "up", "level": 12})
+        if re.fullmatch(r"(сделай\s+)?(потише|тише|убавь\s+(звук|громкость))", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_down", fast_tool="set_volume", fast_args={"action": "down", "level": 12})
+        m_vol = re.fullmatch(r"(поставь\s+|установи\s+)?громкость\s+(на\s+)?(\d{1,3})\s*%?", lower)
+        if m_vol:
+            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_set", fast_tool="set_volume", fast_args={"action": "set", "level": int(m_vol.group(3))})
+        if re.fullmatch(r"(выключи|убери|отключи)\s+звук|без\s+звука|mute", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_mute", fast_tool="set_volume", fast_args={"action": "mute"})
+        if re.fullmatch(r"включи\s+звук|unmute", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_unmute", fast_tool="set_volume", fast_args={"action": "unmute"})
+
+        # 4. Media (MPRIS playerctl)
+        if re.fullmatch(r"(поставь\s+на\s+)?паузу?|продолжи(\s+воспроизведение)?|плей", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_media_pp", fast_tool="media_control", fast_args={"action": "playpause"}, fast_reply=f"Готово{self.sir_suffix}")
+        if re.fullmatch(r"(включи\s+)?следующий\s+трек|дальше", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_media_next", fast_tool="media_control", fast_args={"action": "next"}, fast_reply=f"Следующий трек{self.sir_suffix}")
+        if re.fullmatch(r"(включи\s+)?предыдущий\s+трек", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_media_prev", fast_tool="media_control", fast_args={"action": "prev"}, fast_reply=f"Предыдущий трек{self.sir_suffix}")
+
+        # 5. System status & scroll
+        if re.fullmatch(r"(покажи\s+)?(статус|состояние|загрузку?)\s+(системы|пк|компьютера)", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_status", fast_tool="system_status", fast_args={})
+        if re.fullmatch(r"(прокрути|листай|скролль?)\s+вниз", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_dn", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": -5}, fast_reply=f"Прокрутил вниз{self.sir_suffix}")
+        if re.fullmatch(r"(прокрути|листай|скролль?)\s+вверх", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_up", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": 5}, fast_reply=f"Прокрутил вверх{self.sir_suffix}")
+
+        # 6. Focus window / save note / search / open site or app
+        m_win = re.match(r"^(?:переключи(?:сь)?\s+на\s+окно|открой\s+окно|активируй\s+окно)\s+(.+)$", lower)
+        if m_win:
+            return RouteDecision(tier="T0_INSTANT", reason="fast_focus_win", fast_tool="focus_window", fast_args={"title": m_win.group(1).strip()})
+
+        m_note = re.match(r"^(?:запомни|запиши)\s+заметку[:\s]+(.+)$", lower)
+        if m_note:
+            body = m_note.group(1).strip()
+            return RouteDecision(tier="T0_INSTANT", reason="fast_note", fast_tool="remember_note", fast_args={"title": " ".join(body.split()[:4]), "content": body}, fast_reply=f"Заметка сохранена{self.sir_suffix}")
+
+        m_yt = re.match(r"^(?:найди|поищи|включи)\s+(?:на|в)\s+(?:ютубе?|ютьюбе?|youtube)\s+(.+)$", lower)
+        if m_yt:
+            q = m_yt.group(1).strip()
+            return RouteDecision(tier="T0_INSTANT", reason="fast_yt", fast_tool="browser_search", fast_args={"query": q, "engine": "youtube"}, fast_reply=f"Ищу на YouTube: {q}{self.sir_suffix}")
+
+        m_gg = re.match(r"^(?:загугли|погугли|найди\s+в\s+(?:гугле|интернете|google))\s+(.+)$", lower)
+        if m_gg:
+            q = m_gg.group(1).strip()
+            return RouteDecision(tier="T0_INSTANT", reason="fast_google", fast_tool="browser_search", fast_args={"query": q, "engine": "google"}, fast_reply=f"Ищу в Google: {q}{self.sir_suffix}")
+
+        m_open = re.match(r"^(?:открой|запусти|включи|зайди\s+на|перейди\s+на|открыть|запустить)\s+(.+)$", lower)
+        if m_open:
+            raw_target = m_open.group(1).strip()
+            target = _clean_app_query(raw_target)
+            if target in {"рабочий стол", "загрузки", "документы", "изображения", "картинки", "видео", "музыка", "домашняя"}:
+                return RouteDecision(tier="T0_INSTANT", reason="fast_folder", fast_tool="open_path", fast_args={"path": target}, fast_reply=f"Открываю папку «{target}»{self.sir_suffix}")
+            resolved_app = _resolve_alias(target)
+            if resolved_app is not None:
+                return RouteDecision(tier="T0_INSTANT", reason="fast_app", fast_tool="open_application", fast_args={"app_name": resolved_app[0]}, fast_reply=f"Запускаю {resolved_app[0]}{self.sir_suffix}")
+            if target in SITE_SHORTCUTS or ("." in target and " " not in target and not target.endswith((".py", ".sh", ".txt", ".pdf"))):
+                return RouteDecision(tier="T0_INSTANT", reason="fast_site", fast_tool="browser_open_url", fast_args={"url": target}, fast_reply=f"Открываю {target}{self.sir_suffix}")
+            if len(target.split()) <= 2 and " и " not in target:
+                return RouteDecision(tier="T0_INSTANT", reason="fast_app", fast_tool="open_application", fast_args={"app_name": target}, fast_reply=f"Запускаю {target}{self.sir_suffix}")
+
+        # Standalone app/site launch (e.g. user says/types just "телеграмм", "браузер", "ютуб", "дискорд")
+        if len(lower.split()) <= 2:
+            standalone = _clean_app_query(lower)
+            resolved_standalone = _resolve_alias(standalone)
+            if resolved_standalone is not None:
+                return RouteDecision(
+                    tier="T0_INSTANT",
+                    reason="fast_app_standalone",
+                    fast_tool="open_application",
+                    fast_args={"app_name": resolved_standalone[0]},
+                    fast_reply=f"Запускаю {resolved_standalone[0]}{self.sir_suffix}",
+                )
+            if standalone in SITE_SHORTCUTS:
+                return RouteDecision(
+                    tier="T0_INSTANT",
+                    reason="fast_site_standalone",
+                    fast_tool="browser_open_url",
+                    fast_args={"url": standalone},
+                    fast_reply=f"Открываю {standalone}{self.sir_suffix}",
+                )
+
+        if lower in _KEY_MAP:
+            return RouteDecision(tier="T0_INSTANT", reason="fast_key", fast_tool="press_hotkey", fast_args={"keys": _KEY_MAP[lower]}, fast_reply=f"Выполнено{self.sir_suffix}")
+
+        # Tier 2 / Tier 1
+        if _VISION_PATTERNS.search(cleaned):
+            return RouteDecision(tier="T2_SMART", reason="vision_screen_agent")
+        if _COMPLEX_PATTERNS.search(cleaned) or len(cleaned) >= 160:
+            return RouteDecision(tier="T2_SMART", reason="complex_reasoning")
+        return RouteDecision(tier="T1_FAST", reason="fast_llm_general")
