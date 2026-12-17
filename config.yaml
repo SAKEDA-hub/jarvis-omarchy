@@ -9,8 +9,8 @@ assistant:
   require_wake_word: true
   conversation_window_sec: 12
   wake_reply: Слушаю, сэр.
-  max_history_messages: 10
-  max_tool_steps: 5
+  max_history_messages: 8
+  max_tool_steps: 10
 ui:
   theme: cyan
   opacity: 94

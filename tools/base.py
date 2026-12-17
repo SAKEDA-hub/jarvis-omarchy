@@ -45,6 +45,7 @@ class ToolContext:
     safety: "SafetyGate"
     llm: "LLMClient | None" = None
     source: str = "pc_voice"
+    on_before_gui_action: Callable[[], None] | None = None
 
 
 ToolFunc = Callable[..., Awaitable[ToolResult]]

@@ -109,6 +109,7 @@ class JarvisCore:
         self._initialized = False
         self._active_until: float = 0.0
         self.on_tool_status: Callable[[str, str], None] | None = None
+        self.on_before_gui_action: Callable[[], None] | None = None
 
     def _emit_tool_status(self, phase: str, tool_name: str) -> None:
         if self.on_tool_status is not None:
@@ -283,6 +284,7 @@ class JarvisCore:
             safety=self.safety,
             llm=self.llm,
             source=source,
+            on_before_gui_action=self.on_before_gui_action,
         )
 
         # ── TIER 0B: Instant Fast-Path Tool (< 5 ms routing + direct tool execution) ──
@@ -377,9 +379,18 @@ class JarvisCore:
                 tool_results.append((tc, res))
 
             # ULTRA-LOW LATENCY SHORTCUT: single direct-action tool succeeded with no data payload
-            # -> speak crisp confirmation immediately without paying for a 2nd LLM round-trip!
+            # ONLY short-circuit for simple single-step requests (never interrupt multi-step GUI/messaging chains!)
+            _multi_step_markers = (
+                "напиши", "отправ", "сообщен", "контакт", "чат", "клик", "нажм",
+                "введ", "напечат", "выбер", "потом", "затем", " и ", "чтобы",
+            )
+            is_multi_step_intent = (
+                decision.tier == "T2_SMART"
+                or any(m in cleaned_text.lower() for m in _multi_step_markers)
+            )
             if (
-                len(tool_results) == 1
+                not is_multi_step_intent
+                and len(tool_results) == 1
                 and not final_text_parts
                 and tool_results[0][0].name in _DIRECT_REPLY_TOOLS
                 and tool_results[0][1].ok

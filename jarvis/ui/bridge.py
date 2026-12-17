@@ -100,6 +100,7 @@ class JarvisDesktopBridge(QObject):
     mic_changed = Signal(bool)
     wake_mode_changed = Signal(bool)
     show_hud_requested = Signal()
+    hide_hud_requested = Signal()
     toggle_hud_requested = Signal()
     shutdown_requested = Signal()
     ready = Signal(str)
@@ -219,6 +220,7 @@ class JarvisDesktopBridge(QObject):
         self._settings = load_settings()
         self._core = JarvisCore(self._settings)
         self._core.on_tool_status = self._on_tool_status
+        self._core.on_before_gui_action = lambda: self.hide_hud_requested.emit()
         await self._core.init()
 
         self._stt = JarvisSTT(self._settings.stt, groq_api_key=self._settings.groq_api_key)
@@ -635,6 +637,12 @@ class JarvisDesktopBridge(QObject):
             self._tts.shutdown()
         if self._core:
             await self._core.shutdown()
+        try:
+            from jarvis.core.uinput_ctl import input_ctl
+
+            input_ctl.close()
+        except Exception:
+            pass
         if self._island:
             await self._island.stop_server()
 

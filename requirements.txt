@@ -20,9 +20,10 @@ sounddevice>=0.5.1
 numpy>=1.26.4,<2.3
 av>=14.0.0
 
-# === Desktop HUD (Qt6 Wayland-native) & Browser/Vision ===
+# === Desktop HUD (Qt6 Wayland-native), Input & Browser/Vision ===
 PySide6-Essentials>=6.8.0
 Pillow>=11.0.0
+evdev>=1.7.0
 playwright>=1.49.0
 
 # === Telegram 24/7 Bridge ===

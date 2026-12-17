@@ -166,10 +166,6 @@ def _find_desktop_entry(query: str) -> str | None:
 
 
 def _exec_in_hyprland(cmd: str) -> None:
-    if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        rc, _, _ = _run_cmd(["hyprctl", "dispatch", "exec", cmd])
-        if rc == 0:
-            return
     subprocess.Popen(
         cmd,
         shell=True,
@@ -480,17 +476,26 @@ async def hyprland_control(ctx: ToolContext, action: str, workspace: int = 1) ->
     if not shutil.which("hyprctl"):
         return ToolResult(ok=False, message="hyprctl не найден (не сессия Hyprland).")
 
-    cmds = {
+    lua_cmds = {
+        "switch_workspace": ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {int(workspace)} }})"],
+        "move_to_workspace": ["hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = {int(workspace)} }})"],
+        "toggle_floating": ["hyprctl", "dispatch", 'hl.dsp.window.float({ action = "toggle" })'],
+        "toggle_fullscreen": ["hyprctl", "dispatch", 'hl.dsp.window.fullscreen({ mode = "fullscreen" })'],
+        "reload": ["hyprctl", "reload"],
+    }
+    legacy_cmds = {
         "switch_workspace": ["hyprctl", "dispatch", "workspace", str(workspace)],
         "move_to_workspace": ["hyprctl", "dispatch", "movetoworkspace", str(workspace)],
         "toggle_floating": ["hyprctl", "dispatch", "togglefloating"],
         "toggle_fullscreen": ["hyprctl", "dispatch", "fullscreen", "1"],
         "reload": ["hyprctl", "reload"],
     }
-    cmd = cmds.get(action)
+    cmd = lua_cmds.get(action)
     if not cmd:
         return ToolResult(ok=False, message=f"Неизвестное действие Hyprland: {action}")
     rc, _, err = await asyncio.to_thread(_run_cmd, cmd)
+    if rc != 0 and action != "reload":
+        rc, _, err = await asyncio.to_thread(_run_cmd, legacy_cmds[action])
     if rc != 0:
         return ToolResult(ok=False, message=f"Ошибка hyprctl: {err}")
     return ToolResult(ok=True, message=f"Hyprland: {action} выполнено.")

@@ -51,8 +51,8 @@ class AssistantConfig(BaseModel):
     require_wake_word: bool = True
     conversation_window_sec: int = 12
     wake_reply: str = "Слушаю, сэр."
-    max_history_messages: int = 10
-    max_tool_steps: int = 5
+    max_history_messages: int = 8
+    max_tool_steps: int = 10
 
 
 class UIConfig(BaseModel):
@@ -195,14 +195,21 @@ class Settings(BaseModel):
         mem_block = f"\n\n[ДОЛГАЯ ПАМЯТЬ]\n{memory_context}" if memory_context else ""
 
         return (
-            f"Ты — {self.assistant.name}, сверхбыстрый персональный AI-ассистент с полным доступом к Omarchy Linux (Arch Linux + Hyprland / Wayland).\n"
+            f"Ты — {self.assistant.name}, сверхбыстрый персональный AI-ассистент с полным доступом к Omarchy Linux (Arch Linux + Hyprland / Wayland), "
+            f"включая зрение экрана (Gemini Vision) и физическое управление мышью и клавиатурой (/dev/uinput).\n"
             f"Язык по умолчанию: естественный, грамотный русский.\n"
             f"{title_rule}\n"
             f"{format_rule}\n"
             "ПРАВИЛА:\n"
-            "1. Для действий с ОС, Hyprland, приложениями, файлами, браузером, экраном, звуком или пакетами Arch — НЕМЕДЛЕННО вызывай инструмент.\n"
-            "2. Опасные действия (удаление, завершение процессов, пакеты, bash/sudo, выключение ПК) автоматически защищены подтверждением человека.\n"
-            "3. После выполнения инструмента коротко доложи результат (1–2 фразы)."
+            "1. Для действий с ОС, Hyprland, приложениями, файлами, браузером, экраном, мышью, клавиатурой, звуком или пакетами — НЕМЕДЛЕННО вызывай инструменты.\n"
+            "2. У тебя ЕСТЬ полный контроль над мышью и клавиатурой через инструменты `click_on_screen_visual`, `click_and_type`, `mouse_action`, `type_text`, `press_hotkey`, `focus_window`, `wait_seconds`, `analyze_screen`. НИКОГДА не отказывайся от задач в приложениях (например, написать сообщение в Telegram, Discord, WhatsApp, браузер, редактор) — выполняй их пошагово через интерфейс!\n"
+            "3. Алгоритм отправки сообщения в мессенджере (Telegram / Discord / WhatsApp):\n"
+            "   - Шаг 1: `focus_window(\"Telegram\")` (если не открыто — `open_application(\"Telegram\")`), затем `wait_seconds(1.2)`.\n"
+            "   - Шаг 2: `click_and_type(\"поле поиска чатов (Search / Поиск) в левом верхнем углу\", \"<имя контакта>\", press_enter=True, clear_first=True)`.\n"
+            "   - Шаг 3: `wait_seconds(0.8)`, затем `click_on_screen_visual(\"контакт или чат '<имя контакта>' в списке результатов поиска слева\")`.\n"
+            "   - Шаг 4: `wait_seconds(0.5)`, затем `click_and_type(\"поле ввода сообщения (Write a message / Написать сообщение) внизу чата\", \"<текст сообщения>\", press_enter=True)`.\n"
+            "4. Опасные действия (удаление, завершение процессов, пакеты, bash/sudo, выключение ПК) автоматически защищены подтверждением человека.\n"
+            "5. После выполнения всех шагов коротко доложи результат (1–2 фразы)."
             f"{mem_block}"
         )
 

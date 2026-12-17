@@ -993,6 +993,7 @@ class JarvisHudWindow(QWidget):
         self.bridge.mic_changed.connect(self._on_mic_changed)
         self.bridge.wake_mode_changed.connect(self._on_wake_mode_changed)
         self.bridge.show_hud_requested.connect(self._restore_from_tray)
+        self.bridge.hide_hud_requested.connect(self._hide_for_gui_action)
         self.bridge.toggle_hud_requested.connect(self._toggle_hud_visibility)
         self.bridge.shutdown_requested.connect(self._quit_app)
         self.bridge.ready.connect(self._on_ready)
@@ -1309,6 +1310,10 @@ class JarvisHudWindow(QWidget):
             self.hide()
         else:
             self._restore_from_tray()
+
+    def _hide_for_gui_action(self) -> None:
+        if self.isVisible():
+            self.hide()
 
     def _append_log(self, who: str, text: str) -> None:
         color = (
