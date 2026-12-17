@@ -413,6 +413,7 @@ class JarvisCore:
                         {
                             "id": tc.id,
                             "type": "function",
+                            "thought_signature": tc.thought_signature,
                             "function": {
                                 "name": tc.name,
                                 "arguments": json.dumps(tc.arguments, ensure_ascii=False),

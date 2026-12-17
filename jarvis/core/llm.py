@@ -20,6 +20,7 @@ class ToolCallRequest:
     id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: bytes | None = None
 
 
 @dataclass
@@ -213,7 +214,15 @@ class LLMClient:
         tools: list[dict[str, Any]] | None,
     ) -> AsyncIterator[StreamEvent]:
         payload_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        payload_msgs.extend(messages)
+        for m in messages:
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                clean_tcs = [
+                    {k: v for k, v in tc.items() if k != "thought_signature"}
+                    for tc in m["tool_calls"]
+                ]
+                payload_msgs.append({**m, "tool_calls": clean_tcs})
+            else:
+                payload_msgs.append(m)
 
         kwargs: dict[str, Any] = {
             "model": model,
@@ -306,35 +315,50 @@ class LLMClient:
         from google.genai import types
 
         contents: list[types.Content] = []
-        for m in messages:
+        i = 0
+        while i < len(messages):
+            m = messages[i]
             role = m["role"]
             if role == "user":
                 contents.append(
                     types.Content(role="user", parts=[types.Part.from_text(text=str(m["content"]))])
                 )
+                i += 1
             elif role == "assistant":
                 parts: list[types.Part] = []
                 if m.get("content"):
                     parts.append(types.Part.from_text(text=str(m["content"])))
-                for tc in m.get("tool_calls", []):
+                for idx_tc, tc in enumerate(m.get("tool_calls", [])):
                     fn = tc["function"]
                     raw_args = fn.get("arguments", "{}")
                     parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    parts.append(types.Part.from_function_call(name=fn["name"], args=parsed or {}))
+                    sig = tc.get("thought_signature")
+                    if sig is None and idx_tc == 0:
+                        sig = b"skip_thought_signature_validator"
+                    part_kwargs: dict[str, Any] = {
+                        "function_call": types.FunctionCall(name=fn["name"], args=parsed or {}),
+                    }
+                    if sig is not None:
+                        part_kwargs["thought_signature"] = sig
+                    parts.append(types.Part(**part_kwargs))
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
+                i += 1
             elif role == "tool":
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=m.get("name", "tool"),
-                                response={"result": str(m.get("content", ""))},
-                            )
-                        ],
+                # Merge consecutive tool responses into one user Content turn (required by Gemini)
+                resp_parts: list[types.Part] = []
+                while i < len(messages) and messages[i]["role"] == "tool":
+                    tm = messages[i]
+                    resp_parts.append(
+                        types.Part.from_function_response(
+                            name=tm.get("name", "tool"),
+                            response={"result": str(tm.get("content", ""))},
+                        )
                     )
-                )
+                    i += 1
+                contents.append(types.Content(role="user", parts=resp_parts))
+            else:
+                i += 1
 
         gemini_tools = None
         if tools:
@@ -367,17 +391,37 @@ class LLMClient:
             )
             found_calls: list[ToolCallRequest] = []
             async for chunk in response_stream:
-                if getattr(chunk, "function_calls", None):
-                    for idx, fc in enumerate(chunk.function_calls):
-                        found_calls.append(
-                            ToolCallRequest(
-                                id=getattr(fc, "id", None) or f"gem_call_{idx}_{int(time.time()*1000)}",
-                                name=fc.name,
-                                arguments=dict(fc.args or {}),
+                candidates = getattr(chunk, "candidates", None) or []
+                handled_parts = False
+                for cand in candidates:
+                    content = getattr(cand, "content", None)
+                    c_parts = getattr(content, "parts", None) or []
+                    for idx, part in enumerate(c_parts):
+                        handled_parts = True
+                        fc = getattr(part, "function_call", None)
+                        if fc is not None:
+                            found_calls.append(
+                                ToolCallRequest(
+                                    id=getattr(fc, "id", None) or f"gem_call_{len(found_calls)}_{int(time.time()*1000)}",
+                                    name=fc.name,
+                                    arguments=dict(fc.args or {}),
+                                    thought_signature=getattr(part, "thought_signature", None),
+                                )
                             )
-                        )
-                elif getattr(chunk, "text", None):
-                    yield StreamEvent(kind="text", text=chunk.text)
+                        elif getattr(part, "text", None) and not getattr(part, "thought", False):
+                            yield StreamEvent(kind="text", text=part.text)
+                if not handled_parts:
+                    if getattr(chunk, "function_calls", None):
+                        for idx, fc in enumerate(chunk.function_calls):
+                            found_calls.append(
+                                ToolCallRequest(
+                                    id=getattr(fc, "id", None) or f"gem_call_{len(found_calls)}_{int(time.time()*1000)}",
+                                    name=fc.name,
+                                    arguments=dict(fc.args or {}),
+                                )
+                            )
+                    elif getattr(chunk, "text", None):
+                        yield StreamEvent(kind="text", text=chunk.text)
 
             if found_calls:
                 yield StreamEvent(kind="tool_calls", tool_calls=found_calls)
