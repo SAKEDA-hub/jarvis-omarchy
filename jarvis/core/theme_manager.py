@@ -14,16 +14,16 @@ THEME_DIR = Path.home() / ".config" / "jarvis-phonebox"
 THEME_FILE = THEME_DIR / "theme.json"
 
 ALLOWED_ENVS = ("hex", "scan", "radar", "dots", "clean")
-ALLOWED_PHONEBOX_THEMES = ("terminal", "depth", "neumorphism", "umber", "slate", "default")
+ALLOWED_PHONEBOX_THEMES = ("depth", "amoled", "midnight", "slate", "graphite", "neumorphism", "default", "terminal")
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 PRESETS: dict[str, dict[str, str]] = {
-    "mark7":      {"name": "Mark VII",   "pb_theme": "terminal",    "accent": "#29d3ff", "env": "hex"},
-    "hulkbuster": {"name": "Hulkbuster", "pb_theme": "terminal",    "accent": "#ffb547", "env": "scan"},
-    "stealth":    {"name": "Stealth",    "pb_theme": "slate",       "accent": "#34d399", "env": "radar"},
-    "violet":     {"name": "Arc Violet", "pb_theme": "depth",       "accent": "#b47aff", "env": "dots"},
-    "crimson":    {"name": "Crimson",    "pb_theme": "neumorphism", "accent": "#ff4d5e", "env": "radar"},
-    "frost":      {"name": "Cryo Ice",   "pb_theme": "slate",       "accent": "#8be9ff", "env": "clean"},
+    "mark7":      {"name": "Mark VII",   "pb_theme": "depth",    "accent": "#29d3ff", "env": "hex"},
+    "hulkbuster": {"name": "Hulkbuster", "pb_theme": "amoled",   "accent": "#ffb547", "env": "scan"},
+    "stealth":    {"name": "Stealth",    "pb_theme": "slate",    "accent": "#34d399", "env": "radar"},
+    "violet":     {"name": "Arc Violet", "pb_theme": "depth",    "accent": "#b47aff", "env": "dots"},
+    "crimson":    {"name": "Crimson",    "pb_theme": "amoled",   "accent": "#ff4d5e", "env": "radar"},
+    "frost":      {"name": "Cryo Ice",   "pb_theme": "midnight", "accent": "#8be9ff", "env": "clean"},
 }
 
 # Backward-compatibility aliases for older Desktop HUD theme keys
@@ -70,7 +70,7 @@ def derive_palette(accent: str) -> dict[str, str]:
 DEFAULT_THEME: dict[str, Any] = {
     "preset": "mark7",
     "name": "Mark VII",
-    "pb_theme": "terminal",
+    "pb_theme": "depth",
     "accent": "#29d3ff",
     "env": "hex",
     **derive_palette("#29d3ff"),

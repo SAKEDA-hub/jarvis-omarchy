@@ -240,7 +240,7 @@ def render_home_html(theme: dict[str, str]) -> str:
     const m = s && s.media;
     if (m && m.title) {{
       document.getElementById('mTitle').textContent = m.title;
-      document.getElementById('mArt').textContent = (m.artist || '') + (m.playing ? ' · ▶' : ' · ⏸');
+      document.getElementById('mArt').textContent = (m.artist || '') + (m.playing ? ' · PLAY' : ' · PAUSE');
       const pct = (m.durationSec > 0 && m.positionSec != null) ? Math.min(100, Math.round((m.positionSec / m.durationSec) * 100)) : (m.playing ? 50 : 0);
       document.getElementById('mBar').style.width = pct + '%';
     }} else {{
@@ -256,23 +256,34 @@ def render_home_html(theme: dict[str, str]) -> str:
 
 
 def push_theme_to_phonebox(theme: dict[str, str]) -> bool:
-    """Recolor ENTIRE PhoneBox app (global theme, accent, textColor, all shortcuts, Stark Home)."""
+    """Recolor ENTIRE PhoneBox app in real time (theme, accent, appearance palette, shortcuts, Stark Home, full-width Jarvis)."""
     if not PHONEBOX_CONFIG.exists():
         return False
     cfg: dict[str, Any] = json.loads(PHONEBOX_CONFIG.read_text(encoding="utf-8"))
     accent = theme["accent"]
     pal = derive_palette(accent)
 
+    # Note: PhoneBox's built-in "terminal" theme hardcodes phosphor green (#33ff66) regardless of accent.
+    # Always use an accent-reactive theme (depth / amoled / midnight / slate / graphite / default) so every page recolors live.
+    pb_theme = str(theme.get("pb_theme", "depth"))
+    if pb_theme == "terminal":
+        pb_theme = "depth"
+
     disp = cfg.setdefault("display", {})
-    disp["theme"] = theme.get("pb_theme", "terminal")
+    disp["theme"] = pb_theme
     disp["accent"] = accent
     disp["fontStyle"] = "mono"
-    disp["artTint"] = False
+    disp["artTint"] = "off"
     disp["appearance"] = {
-        "preset": "seamless" if disp["theme"] == "terminal" else "default",
+        "style": "cards",
         "font": "mono",
         "border": True,
         "textColor": pal["ice"],
+        "elementColor": accent,
+        "controlColor": accent,
+        "controlFill": 22,
+        "sliderColor": accent,
+        "sliderFill": 90,
     }
 
     # Recolor ALL shortcut tiles to match the chosen theme color
@@ -282,10 +293,21 @@ def push_theme_to_phonebox(theme: dict[str, str]) -> bool:
 
     new_html = render_home_html({**theme, **pal})
     for page in cfg.get("pages", []):
-        if page.get("id") == "home":
+        pid = page.get("id")
+        if pid == "home":
             for w in page.get("widgets", []):
                 if w.get("id") == "stark-home" and w.get("type") == "html":
                     w.setdefault("options", {})["html"] = new_html
+        elif pid == "jarvis":
+            # Remove the separate left mic widget and expand Jarvis HUD panel to full 12x6 screen
+            widgets = page.get("widgets", [])
+            panel = next((w for w in widgets if w.get("id") == "jarvis-panel" or w.get("type") == "html"), None)
+            if panel is not None:
+                panel["x"] = 0
+                panel["y"] = 0
+                panel["w"] = 12
+                panel["h"] = 6
+                page["widgets"] = [panel]
 
     req = urllib.request.Request(
         PHONEBOX_SETTINGS_URL,

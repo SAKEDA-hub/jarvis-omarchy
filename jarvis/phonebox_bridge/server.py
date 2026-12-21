@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""PhoneBox HTTP + Voice + Multi-Device Mesh bridge for J.A.R.V.I.S. on Omarchy Linux."""
+"""PhoneBox HTTP + Voice + Multi-Device Mesh + Multi-Provider AI bridge for J.A.R.V.I.S."""
 
 from __future__ import annotations
 
 import asyncio
 import hmac
 import io
+import json
 import logging
 import os
 import re
 import secrets
 import signal
+import socket
 import sys
 import time
 import uuid
@@ -30,7 +32,7 @@ from jarvis.bootstrap import setup_environment
 
 setup_environment()
 
-from jarvis.config import load_settings, save_settings
+from jarvis.config import AIProviderConfig, load_settings, save_settings, upsert_env_secret
 from jarvis.core.engine import JarvisCore
 from jarvis.core.mesh import read_local_clipboard, write_local_clipboard
 from jarvis.core.safety import PendingConfirmation
@@ -40,7 +42,6 @@ from jarvis.core.theme_manager import (
     HEX_COLOR_RE,
     PRESETS,
     THEME_DIR,
-    THEME_FILE,
     build_theme,
     load_theme,
     save_theme,
@@ -52,6 +53,7 @@ from jarvis.phonebox_bridge.theme_sync import (
     push_theme_to_phonebox,
     read_phonebox_display,
 )
+from jarvis.ui.island_ipc import get_socket_path, get_state_path
 from jarvis.voice.tts import JarvisTTS, sanitize_for_speech
 
 log = logging.getLogger("jarvis.phonebox")
@@ -85,6 +87,43 @@ def load_or_create_token() -> str:
     return tok
 
 
+def _send_local_ipc(cmd: str) -> dict[str, Any]:
+    """Send a fast control command ('ptt' | 'stop' | 'ping') to the running Jarvis Desktop/Voice daemon."""
+    sock_path = get_socket_path()
+    if not sock_path.exists():
+        return {"ok": False, "error": "Голосовой демон Джарвиса не запущен на этом устройстве."}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.8)
+            s.connect(str(sock_path))
+            s.sendall((json.dumps({"cmd": cmd, "args": []}) + "\n").encode("utf-8"))
+            raw = s.recv(4096).decode("utf-8", errors="ignore").strip()
+            if raw:
+                return json.loads(raw)
+            return {"ok": True}
+    except Exception as exc:
+        return {"ok": False, "error": f"Нет ответа от голосового ядра: {exc}"}
+
+
+def _read_local_voice_state() -> dict[str, Any]:
+    """Read live voice daemon state (listening / thinking / speaking / audio_level) from island IPC JSON."""
+    p = get_state_path()
+    try:
+        if not p.exists():
+            return {"alive": False, "state": "offline", "status": "", "audio_level": 0.0}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {
+            "alive": bool(data.get("alive")),
+            "state": str(data.get("state", "offline")),
+            "drop_down": bool(data.get("drop_down")),
+            "status": str(data.get("status", "")),
+            "audio_level": float(data.get("audio_level", 0.0) or 0.0),
+            "last_reply": str(data.get("last_reply", "")),
+        }
+    except Exception:
+        return {"alive": False, "state": "offline", "status": "", "audio_level": 0.0}
+
+
 class JarvisPhoneBoxBridge:
     def __init__(self, core: JarvisCore, tts: JarvisTTS, token: str) -> None:
         self.core = core
@@ -108,7 +147,6 @@ class JarvisPhoneBoxBridge:
         self.core.safety.register_notifier(self._on_safety_request)
 
     async def bootstrap_history(self) -> None:
-        """Seed recent shared messages from SQLite so PhoneBox and Desktop HUD stay aligned."""
         try:
             rows = await self.core.memory.get_recent_messages(limit=12)
             for r in rows:
@@ -135,7 +173,6 @@ class JarvisPhoneBoxBridge:
             log.debug("History seed skipped: %s", exc)
 
     async def _sync_external_messages(self) -> None:
-        """Pull new Desktop/Voice/Telegram messages from shared SQLite DB into PhoneBox feed."""
         if self.busy:
             return
         try:
@@ -168,20 +205,24 @@ class JarvisPhoneBoxBridge:
             pass
 
     def _sync_theme_files(self) -> None:
-        """Keep theme in two-way sync with Desktop HUD (theme.json) and PhoneBox Settings (config.json)."""
-        # 1. Check shared theme.json (updated by Desktop HUD or Mesh peer)
+        # 1. Shared theme.json (updated by Desktop HUD or Mesh peer)
         try:
             t_mt = theme_mtime()
             if t_mt > self._last_theme_mtime:
                 self._last_theme_mtime = t_mt
                 loaded = load_theme()
-                if loaded.get("accent") != self.theme.get("accent") or loaded.get("env") != self.theme.get("env") or loaded.get("preset") != self.theme.get("preset") or loaded.get("pb_theme") != self.theme.get("pb_theme"):
+                if (
+                    loaded.get("accent") != self.theme.get("accent")
+                    or loaded.get("env") != self.theme.get("env")
+                    or loaded.get("preset") != self.theme.get("preset")
+                    or loaded.get("pb_theme") != self.theme.get("pb_theme")
+                ):
                     self.theme = loaded
                     return
         except Exception:
             pass
 
-        # 2. Check PhoneBox Settings config.json (if user edited accent/theme in PhoneBox native UI)
+        # 2. PhoneBox Settings config.json
         try:
             if not PHONEBOX_CONFIG.exists():
                 return
@@ -336,7 +377,6 @@ class JarvisPhoneBoxBridge:
         effective_target = (target or self.target_device or "local").strip().lower()
         msg_id = uuid.uuid4().hex[:10]
 
-        # If target is local, still allow natural-language prefix ("на компе открой стим")
         if effective_target in ("local", "", self.core.settings.node.id.lower()):
             nl_target, nl_cmd = self.core.mesh.extract_target_device(cleaned)
             if nl_target and nl_target != "local":
@@ -380,7 +420,6 @@ class JarvisPhoneBoxBridge:
             self.current_tool = ""
             self._active_tools = []
             try:
-                # Route to remote peer or broadcast to all peers if requested
                 if effective_target == "all" or peer is not None:
                     self.current_tool = f"mesh:{target_label}"
                     res = await self.core.mesh.dispatch_command(effective_target, cleaned, source=source)
@@ -458,10 +497,12 @@ class JarvisPhoneBoxBridge:
         await self._sync_external_messages()
         llm_status = self.core.llm.get_status()
         nodes = await self.core.mesh.list_nodes(llm_status=llm_status, theme=self.theme)
+        voice = _read_local_voice_state()
         return web.json_response(
             {
-                "busy": self.busy,
+                "busy": self.busy or voice.get("state") in ("thinking", "speaking"),
                 "current_tool": self.current_tool,
+                "voice": voice,
                 "audio_mode": self.audio_mode,
                 "target_device": self.target_device,
                 "theme": self.theme,
@@ -474,6 +515,23 @@ class JarvisPhoneBoxBridge:
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    async def handle_listen(self, request: web.Request) -> web.Response:
+        """Triggered by tapping the spinning Arc Reactor on PhoneBox — wakes Jarvis voice listening immediately."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        res = await asyncio.to_thread(_send_local_ipc, "ptt")
+        if res.get("ok"):
+            return web.json_response({"ok": True, "voice": _read_local_voice_state()})
+        return web.json_response({"ok": False, "error": res.get("error", "Voice daemon offline")}, status=503)
+
+    async def handle_stop(self, request: web.Request) -> web.Response:
+        """Stop active voice listening/speaking immediately."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        self.tts.stop()
+        res = await asyncio.to_thread(_send_local_ipc, "stop")
+        return web.json_response({"ok": True, "ipc": res, "voice": _read_local_voice_state()})
 
     async def _apply_and_sync_theme(
         self,
@@ -490,6 +548,9 @@ class JarvisPhoneBoxBridge:
             raise ValueError("Invalid environment")
 
         next_theme = build_theme(body, base=self.theme, source=source)
+        # Never get stuck on green-locked terminal when user picks a color/preset
+        if next_theme.get("pb_theme") == "terminal":
+            next_theme["pb_theme"] = "depth"
         self.theme = save_theme(next_theme)
         self._last_theme_mtime = theme_mtime()
 
@@ -609,7 +670,6 @@ class JarvisPhoneBoxBridge:
         return web.json_response({"ok": True})
 
     async def handle_ha_conversation(self, request: web.Request) -> web.Response:
-        """Home Assistant-compatible endpoint used by PhoneBox's native Android mic widget."""
         if not self._is_authorized(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
         try:
@@ -668,7 +728,212 @@ class JarvisPhoneBoxBridge:
             self.audio_cache.clear()
         return web.json_response({"ok": True})
 
-    # ── Multi-Device Mesh & Local Qwen 4 API Endpoints ────────────────────
+    # ── Universal AI Providers & Local Qwen 4 Endpoints ───────────────────
+
+    async def handle_providers_get(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        return web.json_response({"ok": True, "llm": self.core.llm.get_status()}, headers={"Cache-Control": "no-store"})
+
+    async def handle_providers_post(self, request: web.Request) -> web.Response:
+        """Add, edit, activate, toggle, or remove any AI API provider (Qwen 4, DeepSeek, OpenRouter, Gemini, Groq)."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        action = str(body.get("action", "upsert")).strip().lower()
+        s = self.core.settings
+
+        if action == "activate":
+            pid = str(body.get("id", "auto")).strip() or "auto"
+            s.llm.active_provider_id = pid
+            save_settings(s)
+            self.core.apply_settings_update()
+            return web.json_response({"ok": True, "llm": self.core.llm.get_status()})
+
+        if action == "remove":
+            pid = str(body.get("id", "")).strip()
+            if pid in ("qwen4_local", "gemini_cloud", "groq_cloud"):
+                return web.json_response({"error": "Встроенный провайдер нельзя удалить, его можно отключить."}, status=400)
+            s.llm.providers = [p for p in s.llm.providers if p.id != pid]
+            if s.llm.active_provider_id == pid:
+                s.llm.active_provider_id = "auto"
+            save_settings(s)
+            self.core.apply_settings_update()
+            return web.json_response({"ok": True, "llm": self.core.llm.get_status()})
+
+        if action == "toggle":
+            pid = str(body.get("id", "")).strip()
+            enabled = bool(body.get("enabled", True))
+            if pid == "qwen4_local":
+                s.local_llm.enabled = enabled
+            found = False
+            for p in s.llm.providers:
+                if p.id == pid:
+                    p.enabled = enabled
+                    found = True
+                    break
+            if not found and pid != "qwen4_local":
+                for eff in s.effective_providers():
+                    if eff.id == pid:
+                        eff.enabled = enabled
+                        s.llm.providers.append(eff)
+                        break
+            save_settings(s)
+            self.core.apply_settings_update()
+            return web.json_response({"ok": True, "llm": self.core.llm.get_status()})
+
+        # action == "upsert"
+        name = str(body.get("name", "")).strip() or "Custom AI"
+        raw_id = str(body.get("id", "")).strip().lower()
+        pid = re.sub(r"[^a-z0-9_-]", "_", raw_id) if raw_id else re.sub(r"[^a-z0-9_-]", "_", name.lower())[:24]
+        pid = pid.strip("_") or f"api_{uuid.uuid4().hex[:6]}"
+        kind = str(body.get("kind", "openai_compatible")).strip().lower()
+        if kind not in ("openai_compatible", "gemini", "groq"):
+            return web.json_response({"error": "Поддерживаются типы: openai_compatible, gemini, groq"}, status=400)
+
+        base_url = str(body.get("base_url", "")).strip()
+        model = str(body.get("model", "")).strip() or ("qwen4" if kind == "openai_compatible" else "")
+        vision_model = str(body.get("vision_model", "")).strip()
+        priority = int(body.get("priority", 5 if pid == "qwen4_local" else 10))
+        enabled = bool(body.get("enabled", True))
+        disable_thinking = bool(body.get("disable_thinking", True))
+        api_key_env = str(body.get("api_key_env", "")).strip().upper()
+        raw_secret = str(body.get("api_key", "")).strip()
+
+        if raw_secret:
+            if not api_key_env:
+                if kind == "gemini":
+                    api_key_env = "GEMINI_API_KEY"
+                elif kind == "groq":
+                    api_key_env = "GROQ_API_KEY"
+                elif pid == "qwen4_local":
+                    api_key_env = "LOCAL_LLM_API_KEY"
+                else:
+                    api_key_env = f"AI_API_KEY_{re.sub(r'[^A-Z0-9]', '_', pid.upper())}"
+            try:
+                api_key_env = upsert_env_secret(api_key_env, raw_secret)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            if api_key_env == "GEMINI_API_KEY":
+                s.gemini_api_key = raw_secret
+            elif api_key_env == "GROQ_API_KEY":
+                s.groq_api_key = raw_secret
+            elif api_key_env == "LOCAL_LLM_API_KEY":
+                s.local_llm_api_key = raw_secret
+
+        entry = AIProviderConfig(
+            id=pid,
+            name=name,
+            kind=kind,  # type: ignore[arg-type]
+            base_url=base_url,
+            model=model,
+            vision_model=vision_model,
+            api_key_env=api_key_env,
+            enabled=enabled,
+            priority=priority,
+            disable_thinking=disable_thinking,
+        )
+
+        # Keep local_llm shorthand synced when editing qwen4_local
+        if pid == "qwen4_local":
+            s.local_llm.enabled = enabled
+            s.local_llm.provider_name = name
+            s.local_llm.base_url = base_url
+            s.local_llm.model = model or "qwen4"
+            s.local_llm.vision_model = vision_model
+            s.local_llm.disable_thinking = disable_thinking
+
+        replaced = False
+        new_list: list[AIProviderConfig] = []
+        for existing in s.llm.providers:
+            if existing.id == pid:
+                new_list.append(entry)
+                replaced = True
+            else:
+                new_list.append(existing)
+        if not replaced:
+            new_list.append(entry)
+        s.llm.providers = new_list
+
+        if body.get("make_primary"):
+            s.llm.active_provider_id = pid
+
+        save_settings(s)
+        self.core.apply_settings_update()
+        return web.json_response({"ok": True, "provider": entry.model_dump(), "llm": self.core.llm.get_status()})
+
+    async def handle_providers_test(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        body: dict[str, Any] = {}
+        try:
+            if request.can_read_body:
+                raw = await request.json()
+                if isinstance(raw, dict):
+                    body = raw
+        except Exception:
+            pass
+        ok, ms, detail, models = await self.core.llm.ping_provider(
+            provider_id=str(body.get("id", "")).strip() or None,
+            kind=str(body.get("kind", "openai_compatible")).strip().lower(),
+            base_url=str(body.get("base_url", "")).strip(),
+            api_key=str(body.get("api_key", "")).strip() if "api_key" in body and str(body.get("api_key", "")).strip() else None,
+        )
+        return web.json_response(
+            {"ok": ok, "latency_ms": ms, "detail": detail, "models": models, "llm": self.core.llm.get_status()}
+        )
+
+    async def handle_llm_config(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        cfg = self.core.settings.local_llm
+        if "enabled" in body:
+            cfg.enabled = bool(body["enabled"])
+        if "base_url" in body:
+            cfg.base_url = str(body["base_url"]).strip()
+        if "model" in body and str(body["model"]).strip():
+            cfg.model = str(body["model"]).strip()
+        if "vision_model" in body:
+            cfg.vision_model = str(body["vision_model"]).strip()
+        if "provider_name" in body and str(body["provider_name"]).strip():
+            cfg.provider_name = str(body["provider_name"]).strip()
+        if "fallback_to_cloud" in body:
+            cfg.fallback_to_cloud = bool(body["fallback_to_cloud"])
+
+        save_settings(self.core.settings)
+        self.core.apply_settings_update()
+        return web.json_response({"ok": True, "llm": self.core.llm.get_status()})
+
+    async def handle_llm_test(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        base_url = None
+        try:
+            if request.can_read_body:
+                body = await request.json()
+                if isinstance(body, dict) and body.get("base_url"):
+                    base_url = str(body["base_url"]).strip()
+        except Exception:
+            pass
+        ok, ms, detail, models = await self.core.llm.ping_local_llm(base_url_override=base_url)
+        return web.json_response(
+            {"ok": ok, "latency_ms": ms, "detail": detail, "models": models, "llm": self.core.llm.get_status()}
+        )
+
+    # ── Multi-Device Mesh Endpoints ───────────────────────────────────────
 
     async def handle_mesh_info(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
@@ -781,9 +1046,14 @@ class JarvisPhoneBoxBridge:
         else:
             aliases = ["пк", "комп", "компьютер", "pc"] if peer_id.lower() == "pc" else []
 
+        token_env = str(body.get("token_env", "")).strip().upper()
+        raw_tok = str(body.get("token", "")).strip()
+        if raw_tok:
+            token_env = token_env or f"JARVIS_NODE_TOKEN_{re.sub(r'[^A-Z0-9]', '_', peer_id.upper())}"
+            token_env = upsert_env_secret(token_env, raw_tok)
+
         caps_raw = body.get("capabilities")
         caps = [str(x).strip() for x in caps_raw] if isinstance(caps_raw, list) else ["desktop_control", "qwen4"]
-        token_env = str(body.get("token_env", "")).strip()
         peer = self.core.mesh.upsert_peer(
             peer_id=peer_id,
             name=name,
@@ -840,62 +1110,14 @@ class JarvisPhoneBoxBridge:
         note_id = await self.core.memory.save_note(title=title, content=content, tags=tags)
         return web.json_response({"ok": True, "kind": "note", "note_id": note_id})
 
-    async def handle_llm_config(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
-            return web.json_response({"error": "Unauthorized"}, status=401)
-        try:
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise ValueError("JSON object expected")
-        except Exception as exc:
-            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
-
-        cfg = self.core.settings.local_llm
-        if "enabled" in body:
-            cfg.enabled = bool(body["enabled"])
-        if "base_url" in body:
-            cfg.base_url = str(body["base_url"]).strip()
-        if "model" in body and str(body["model"]).strip():
-            cfg.model = str(body["model"]).strip()
-        if "vision_model" in body:
-            cfg.vision_model = str(body["vision_model"]).strip()
-        if "provider_name" in body and str(body["provider_name"]).strip():
-            cfg.provider_name = str(body["provider_name"]).strip()
-        if "fallback_to_cloud" in body:
-            cfg.fallback_to_cloud = bool(body["fallback_to_cloud"])
-
-        save_settings(self.core.settings)
-        self.core.apply_settings_update()
-        return web.json_response({"ok": True, "llm": self.core.llm.get_status()})
-
-    async def handle_llm_test(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
-            return web.json_response({"error": "Unauthorized"}, status=401)
-        base_url = None
-        try:
-            if request.can_read_body:
-                body = await request.json()
-                if isinstance(body, dict) and body.get("base_url"):
-                    base_url = str(body["base_url"]).strip()
-        except Exception:
-            pass
-        ok, ms, detail, models = await self.core.llm.ping_local_llm(base_url_override=base_url)
-        return web.json_response(
-            {
-                "ok": ok,
-                "latency_ms": ms,
-                "detail": detail,
-                "models": models,
-                "llm": self.core.llm.get_status(),
-            }
-        )
-
     def create_app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/health", self.handle_health)
         app.router.add_get("/", self.handle_index)
         app.router.add_get("/index.html", self.handle_index)
         app.router.add_get("/api/state", self.handle_state)
+        app.router.add_post("/api/listen", self.handle_listen)
+        app.router.add_post("/api/stop", self.handle_stop)
         app.router.add_get("/api/audio/{msg_id}", self.handle_audio)
         app.router.add_post("/api/audio-mode", self.handle_audio_mode)
         app.router.add_post("/api/target", self.handle_target)
@@ -904,7 +1126,13 @@ class JarvisPhoneBoxBridge:
         app.router.add_post("/api/conversation/process", self.handle_ha_conversation)
         app.router.add_post("/api/confirm", self.handle_confirm)
         app.router.add_post("/api/clear", self.handle_clear)
-        # Multi-device Mesh & Local Qwen 4 routes
+        # Universal AI Providers & Local Qwen 4 routes
+        app.router.add_get("/api/providers", self.handle_providers_get)
+        app.router.add_post("/api/providers", self.handle_providers_post)
+        app.router.add_post("/api/providers/test", self.handle_providers_test)
+        app.router.add_post("/api/llm/config", self.handle_llm_config)
+        app.router.add_post("/api/llm/test", self.handle_llm_test)
+        # Multi-device Mesh routes
         app.router.add_get("/api/mesh/info", self.handle_mesh_info)
         app.router.add_get("/api/mesh/nodes", self.handle_mesh_nodes)
         app.router.add_post("/api/mesh/command", self.handle_mesh_command)
@@ -913,8 +1141,6 @@ class JarvisPhoneBoxBridge:
         app.router.add_get("/api/mesh/clipboard", self.handle_mesh_clipboard_get)
         app.router.add_post("/api/mesh/clipboard", self.handle_mesh_clipboard_post)
         app.router.add_post("/api/mesh/memory/sync", self.handle_mesh_memory_sync)
-        app.router.add_post("/api/llm/config", self.handle_llm_config)
-        app.router.add_post("/api/llm/test", self.handle_llm_test)
         return app
 
 

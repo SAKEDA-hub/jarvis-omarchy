@@ -1,8 +1,9 @@
-"""Configuration loader and YAML persister for Omarchy Linux J.A.R.V.I.S."""
+"""Configuration loader, YAML persister, and safe .env secret updater for Omarchy Linux J.A.R.V.I.S."""
 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +22,8 @@ _PLACEHOLDER_PREFIXES = (
     "placeholder",
     "xxx",
 )
+
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 
 def is_configured_secret(value: str | None) -> bool:
@@ -53,6 +56,40 @@ def parse_optional_bool(value: str | None) -> bool | None:
     return None
 
 
+def upsert_env_secret(var_name: str, value: str, env_path: Path | None = None) -> str:
+    """Safely store an API key or mesh token in local .env (chmod 600, never in config.yaml or git)."""
+    clean_var = re.sub(r"[^A-Z0-9_]", "_", var_name.strip().upper())
+    if not _ENV_KEY_RE.match(clean_var):
+        raise ValueError(f"Недопустимое имя переменной .env: {var_name!r}")
+    clean_val = value.strip().replace("\n", "").replace("\r", "")
+    resolved_env = env_path or (PROJECT_ROOT / ".env")
+    lines: list[str] = []
+    if resolved_env.exists():
+        lines = resolved_env.read_text(encoding="utf-8").splitlines()
+
+    replaced = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k == clean_var:
+                new_lines.append(f"{clean_var}={clean_val}")
+                replaced = True
+                continue
+        new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"{clean_var}={clean_val}")
+
+    resolved_env.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(resolved_env, 0o600)
+    except OSError:
+        pass
+    os.environ[clean_var] = clean_val
+    return clean_var
+
+
 class AssistantConfig(BaseModel):
     name: str = "Д.Ж.А.Р.В.И.С."
     language: str = "ru"
@@ -74,8 +111,23 @@ class UIConfig(BaseModel):
     chat_open_by_default: bool = False
 
 
+class AIProviderConfig(BaseModel):
+    """Universal AI API provider entry (Local Qwen 4, Ollama, llama.cpp, vLLM, DeepSeek, OpenRouter, Gemini, Groq)."""
+
+    id: str
+    name: str
+    kind: Literal["openai_compatible", "gemini", "groq"] = "openai_compatible"
+    base_url: str = ""
+    model: str = ""
+    vision_model: str = ""
+    api_key_env: str = ""
+    enabled: bool = True
+    priority: int = 10
+    disable_thinking: bool = True
+
+
 class LocalLLMConfig(BaseModel):
-    """OpenAI-compatible local LLM endpoint (e.g., Qwen 4 on Omarchy PC via Ollama/vLLM/llama.cpp)."""
+    """Legacy/shorthand config for primary local Qwen 4 OpenAI-compatible API (synced with providers list)."""
 
     enabled: bool = False
     provider_name: str = "Qwen 4 Local"
@@ -91,6 +143,7 @@ class LocalLLMConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     tier1_provider: Literal["local", "groq", "gemini"] = "gemini"
+    active_provider_id: str = "auto"  # "auto" = highest priority enabled & online provider, or explicit provider id
     groq_fast_model: str = "openai/gpt-oss-120b"
     groq_router_model: str = "openai/gpt-oss-120b"
     gemini_fast_model: str = "gemini-3.5-flash-lite"
@@ -98,6 +151,7 @@ class LLMConfig(BaseModel):
     vision_model: str = "gemini-3.5-flash-lite"
     gemini_vertexai: Literal["auto", "true", "false"] = "false"
     temperature: float = 0.25
+    providers: list[AIProviderConfig] = Field(default_factory=list)
 
 
 class PeerNodeConfig(BaseModel):
@@ -241,6 +295,67 @@ class Settings(BaseModel):
         p = Path(relative_or_abs)
         return p if p.is_absolute() else (self.project_root / p)
 
+    def resolve_provider_key(self, provider: AIProviderConfig) -> str | None:
+        if provider.api_key_env:
+            val = os.getenv(provider.api_key_env, "").strip()
+            if val:
+                return val
+        if provider.kind == "gemini":
+            return self.gemini_api_key
+        if provider.kind == "groq":
+            return self.groq_api_key
+        if provider.id == "qwen4_local":
+            return self.local_llm_api_key
+        return None
+
+    def effective_providers(self) -> list[AIProviderConfig]:
+        """Return ordered list of all configured providers (custom providers + built-in Qwen4/Gemini/Groq)."""
+        by_id: dict[str, AIProviderConfig] = {}
+
+        # Always expose built-in Qwen 4 slot (mirrors local_llm when not customized in providers)
+        by_id["qwen4_local"] = AIProviderConfig(
+            id="qwen4_local",
+            name=self.local_llm.provider_name or "Qwen 4 (Локальный ПК)",
+            kind="openai_compatible",
+            base_url=self.local_llm.base_url,
+            model=self.local_llm.model or "qwen4",
+            vision_model=self.local_llm.vision_model,
+            api_key_env="LOCAL_LLM_API_KEY",
+            enabled=self.local_llm.enabled,
+            priority=1,
+            disable_thinking=self.local_llm.disable_thinking,
+        )
+        by_id["gemini_cloud"] = AIProviderConfig(
+            id="gemini_cloud",
+            name="Gemini Cloud",
+            kind="gemini",
+            base_url="",
+            model=self.llm.gemini_fast_model,
+            vision_model=self.llm.vision_model,
+            api_key_env="GEMINI_API_KEY",
+            enabled=self.has_gemini,
+            priority=20,
+            disable_thinking=False,
+        )
+        by_id["groq_cloud"] = AIProviderConfig(
+            id="groq_cloud",
+            name="Groq Cloud",
+            kind="groq",
+            base_url="",
+            model=self.llm.groq_fast_model,
+            vision_model="",
+            api_key_env="GROQ_API_KEY",
+            enabled=self.has_groq,
+            priority=30,
+            disable_thinking=True,
+        )
+
+        # User-defined / overridden providers from config.yaml
+        for p in self.llm.providers:
+            by_id[p.id] = p
+
+        return sorted(by_id.values(), key=lambda x: (x.priority, x.id))
+
     def build_system_prompt(self, *, channel: str = "voice", memory_context: str = "") -> str:
         title_rule = (
             f'Обращайся к пользователю «{self.assistant.user_title}» — спокойно и естественно, с лёгкой британской сдержанностью.'
@@ -313,7 +428,6 @@ def load_settings(config_path: Path | None = None, env_path: Path | None = None)
         telegram_user_id=parse_optional_int(raw_tg_uid),
     )
 
-    # Allow .env to populate local Qwen 4 defaults if not explicitly set in config.yaml
     env_local_url = (os.getenv("LOCAL_LLM_BASE_URL") or os.getenv("CUSTOM_LLM_BASE_URL") or "").strip()
     if env_local_url and not settings.local_llm.base_url.strip():
         settings.local_llm.base_url = env_local_url

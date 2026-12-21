@@ -64,12 +64,13 @@ class JarvisOrbWidget(QWidget):
         self._rgb = [41.0, 211.0, 255.0]
 
         self._timer = QTimer(self)
-        self._timer.setInterval(33)
+        self._timer.setInterval(50)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
     def set_state(self, state: str) -> None:
         self._state = state.upper()
+        self._timer.setInterval(33 if self._state in ("LISTENING", "PROCESSING", "SPEAKING") else 50)
 
     def set_theme(self, theme: str) -> None:
         key = resolve_preset_key(theme)

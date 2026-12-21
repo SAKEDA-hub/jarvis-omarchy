@@ -31,10 +31,13 @@
 
 1. **Авторизация**: токен автоматически создаётся в `~/.config/jarvis-phonebox/token` (права `600`, в Git не попадает).
 2. **Вкладка J.A.R.V.I.S. в PhoneBox**:
-   - Виджет **`jarvis-panel`** (`type: html`) открывает `http://<IP_НОУТА_ИЛИ_ПК>:8777/?token=<TOKEN>` — минималистичную оболочку Stark HUD.
-   - Виджет **`jarvis-mic`** (`type: ha-voice`) использует совместимый эндпоинт `POST /api/conversation/process` (в `PhoneBox/config.json` -> `homeAssistant.url: http://127.0.0.1:8777`), позволяя отдавать голосовые команды прямо с телефона.
-   - Домашний экран **`stark-home`** (`type: html`) отображает телеметрию ПК (CPU/RAM/диск/медиа/часы/реактор) и автоматически перекрашивается под выбранный единый стиль Stark.
-3. **Синхронизация истории**: `server.py` и `run_jarvis_desktop.py` используют общую базу SQLite FTS5 (`data/jarvis_memory.db`), поэтому диалоги и память синхронизированы между телефоном, ноутбуком и голосом.
+   - Виджет **`jarvis-panel`** (`type: html`) занимает весь экран `12×6` (`http://<IP>:8777/?token=<TOKEN>`) без отдельного виджета микрофона слева.
+   - **Нажатие прямо на вращающийся Arc Reactor** вызывает `POST /api/listen` -> мгновенно активирует прослушивание Джарвиса (`ptt` через IPC) и отображает живое состояние `СЛУШАЮ / ДУМАЮ / ОТВЕЧАЮ`. Повторное нажатие останавливает ответ (`POST /api/stop`).
+   - Домашний экран **`stark-home`** (`type: html`) отображает телеметрию ПК и синхронизируется с выбранной палитрой.
+3. **Полная перекраска PhoneBox в реальном времени**:
+   - Используются акцентные темы PhoneBox (`depth`, `amoled`, `midnight`, `slate`, `default` — без фиксированной зелёной темы `terminal`).
+   - Обновляются `display.theme`, `display.accent`, `display.appearance` (`textColor`, `elementColor`, `controlColor`, `sliderColor`), все плитки `shortcuts` и экран `stark-home` через `PUT http://127.0.0.1:8765/api/settings`.
+4. **Синхронизация истории**: `server.py` и `run_jarvis_desktop.py` используют общую базу SQLite FTS5 (`data/jarvis_memory.db`).
 
 ### Установка systemd-сервиса PhoneBox Bridge
 
@@ -84,40 +87,56 @@ systemctl --user status jarvis-phonebox.service
 
 ---
 
-## 4. Подключение локального Qwen 4 на Omarchy PC (с авто-резервом)
+## 4. Универсальный приём API нейросетей (Локальный Qwen 4 + любые другие API)
 
-Система спроектирована так, чтобы **уже сейчас без подключённого ПК** Джарвис работал без задержек через **Gemini / Groq**, а как только вы включите ПК с локальным **Qwen 4**, он автоматически становился основным движком.
+Джарвис поддерживает **реестр любых AI API** (`llm.providers` в `config.yaml` + панель **`ИИ / API`** в PhoneBox и Desktop HUD):
+- **Локальный Qwen 4** на будущем Omarchy PC (`http://<IP_ПК>:11434/v1` для Ollama, `:8080/v1` для `llama-server`, `:8000/v1` для vLLM, `:1234/v1` для LM Studio);
+- **Любой OpenAI-совместимый API** (DeepSeek, OpenRouter, Together, локальный сервер, свой прокси);
+- **Google Gemini** и **Groq Cloud** (работают сейчас и служат мгновенным авто-резервом, если ПК с Qwen 4 выключен).
 
-### Шаг 1. Запустите Qwen 4 на основном ПК с OpenAI-совместимым API
+### Что и где писать (для пользователя и AI-агента)
 
-Подойдёт любой локальный сервер с `/v1/chat/completions` и `/v1/models`:
-- **Ollama** (порт `11434`): `OLLAMA_HOST=0.0.0.0:11434 ollama serve` -> URL `http://<IP_ПК>:11434/v1`
-- **llama.cpp (`llama-server`)** (порт `8080`): `--host 0.0.0.0 --port 8080` -> URL `http://<IP_ПК>:8080/v1`
-- **vLLM** (порт `8000`): `--host 0.0.0.0 --port 8000` -> URL `http://<IP_ПК>:8000/v1`
+| Поле | Что указывать | Пример |
+|---|---|---|
+| `name` | Понятное название нейросети | `Qwen 4 (Основной ПК)` или `DeepSeek` |
+| `kind` | Протокол API | `openai_compatible` / `gemini` / `groq` |
+| `base_url` | Адрес OpenAI-совместимого API (с `/v1` или без) | `http://192.168.1.50:11434/v1` или `https://api.deepseek.com/v1` |
+| `model` | Имя модели на сервере | `qwen4`, `qwen2.5:32b`, `deepseek-chat` |
+| `api_key` / `api_key_env` | Ключ (пусто для локального Qwen 4). При вводе в UI ключ сохраняется **только** в локальный `.env`, а в `config.yaml` пишется имя переменной `api_key_env`. | `AI_API_KEY_DEEPSEEK` |
+| `priority` | Порядок выбора (`1` = главная, `20+` = резерв) | `1` для локального Qwen 4, `20` для Gemini |
 
-### Шаг 2. Укажите API в интерфейсе или `config.yaml`
+### Способ А — через интерфейс PhoneBox или Desktop HUD
+1. Откройте плашку **`ИИ / API`**.
+2. Выберите существующий слот (например `qwen4_local`) или **`+ Новый API-провайдер`**.
+3. Заполните `Название`, `Протокол`, `Адрес API (Base URL)`, `Имя модели` и (если нужно) `API-ключ`.
+4. Нажмите **`ПРОВЕРИТЬ`** -> **`СОХРАНИТЬ API`**.
 
-**Способ А — прямо из PhoneBox или Desktop HUD:**
-1. Откройте плашку **`🖥 Узлы`** -> блок **Локальный Qwen 4 API**.
-2. Введите URL (например `http://192.168.1.50:11434/v1`) и имя модели (например `qwen4`).
-3. Нажмите **`Тест`** для проверки связи и задержки.
-4. Переключите **`Qwen 4: Вкл`** и нажмите **`Сохранить` / `Применить`**.
-
-**Способ Б — через `config.yaml`:**
+### Способ Б — напрямую в `config.yaml` + `.env`
 ```yaml
-local_llm:
-  enabled: true
-  provider_name: Qwen 4 Local
-  base_url: http://192.168.1.50:11434/v1
-  model: qwen4
-  vision_model: ''         # Опционально: qwen4-vl; если пусто — используется Gemini Vision
-  connect_timeout_sec: 2.0 # Быстрый таймаут соединения
-  health_ttl_sec: 15.0     # Кэш недоступности (0 мс задержки, пока ПК выключен)
-  fallback_to_cloud: true  # Автоматический откат на Gemini/Groq
-  disable_thinking: true   # Скрывает <think>...</think> из голосового ответа
+llm:
+  active_provider_id: auto   # auto = по приоритету с авто-резервом, либо id конкретного провайдера
+  providers:
+    - id: qwen4_local
+      name: Qwen 4 (Основной ПК)
+      kind: openai_compatible
+      base_url: http://192.168.1.50:11434/v1
+      model: qwen4
+      api_key_env: LOCAL_LLM_API_KEY
+      enabled: true
+      priority: 1
+      disable_thinking: true
+    - id: deepseek
+      name: DeepSeek
+      kind: openai_compatible
+      base_url: https://api.deepseek.com/v1
+      model: deepseek-chat
+      api_key_env: AI_API_KEY_DEEPSEEK
+      enabled: true
+      priority: 10
+      disable_thinking: true
 ```
 
-> **Как работает авто-резерв:** если основной ПК выключен или вне сети, `LLMClient` кэширует статус недоступности на `health_ttl_sec` секунд и мгновенно маршрутизирует запросы в Gemini/Groq, не замедляя работу ноутбука.
+> **Как работает авто-резерв:** если основной ПК с Qwen 4 выключен или недоступен, `LLMClient` кэширует статус на 15 секунд и мгновенно переводит запросы на следующий доступный провайдер (Gemini / Groq) без задержек.
 
 ---
 

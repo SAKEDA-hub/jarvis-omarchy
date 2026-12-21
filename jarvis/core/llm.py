@@ -1,4 +1,4 @@
-"""Streaming async LLM clients for Local Qwen 4 (OpenAI-compatible), Groq, and Google GenAI (Gemini)."""
+"""Streaming async multi-provider LLM client (Local Qwen 4, any OpenAI-compatible API, Gemini, Groq)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from jarvis.config import Settings
+from jarvis.config import AIProviderConfig, Settings, is_configured_secret
 
 log = logging.getLogger("jarvis.llm")
 
@@ -65,27 +65,45 @@ def _normalize_openai_base_url(raw_url: str) -> str:
 
 
 class LLMClient:
-    """Unified async client: Local Qwen 4 (primary when online) + instant fallback to Gemini / Groq."""
+    """Unified multi-provider async client with priority routing and zero-lag automatic fallback."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._groq: Any = None
         self._gemini: Any = None
         self._gemini_vertex_mode: bool = settings.use_vertex_express
-        self._local_unhealthy_until: float = 0.0
-        self._local_last_ok: float = 0.0
-        self._local_last_error: str = ""
-        self._last_active_provider: str = self._initial_provider_label()
+        self._cooldown_until: dict[str, float] = {}
+        self._last_ok: dict[str, float] = {}
+        self._last_error: dict[str, str] = {}
+        self._last_active_provider: str = ""
 
         self._init_cloud_clients()
+        self._last_active_provider = self._initial_provider_label()
+
+    def _ordered_candidates(self) -> list[AIProviderConfig]:
+        providers = self.settings.effective_providers()
+        active_id = (self.settings.llm.active_provider_id or "auto").strip()
+        if active_id and active_id != "auto":
+            primary = [p for p in providers if p.id == active_id]
+            rest = [p for p in providers if p.id != active_id]
+            providers = primary + rest
+        return providers
+
+    def _is_provider_ready(self, p: AIProviderConfig) -> bool:
+        if not p.enabled:
+            return False
+        if p.kind == "openai_compatible":
+            return bool(p.base_url.strip())
+        if p.kind == "gemini":
+            return self._gemini is not None or is_configured_secret(self.settings.resolve_provider_key(p))
+        if p.kind == "groq":
+            return self._groq is not None or is_configured_secret(self.settings.resolve_provider_key(p))
+        return False
 
     def _initial_provider_label(self) -> str:
-        if self.settings.has_local_llm:
-            return f"{self.settings.local_llm.provider_name} ({self.settings.local_llm.model})"
-        if self.settings.has_gemini:
-            return f"Gemini ({self.settings.llm.gemini_fast_model})"
-        if self.settings.has_groq:
-            return f"Groq ({self.settings.llm.groq_fast_model})"
+        for p in self._ordered_candidates():
+            if self._is_provider_ready(p):
+                return f"{p.name} ({p.model})" if p.model else p.name
         return "Не настроен"
 
     def _init_cloud_clients(self) -> None:
@@ -107,10 +125,10 @@ class LLMClient:
             )
 
     def reload_settings(self, settings: Settings) -> None:
-        """Apply live settings updates (e.g., enabling/pointing to PC Qwen 4 API) without restart."""
+        """Apply live provider/API settings updates without restarting Jarvis."""
         self.settings = settings
-        self._local_unhealthy_until = 0.0
-        self._local_last_error = ""
+        self._cooldown_until.clear()
+        self._last_error.clear()
         self._init_cloud_clients()
         self._last_active_provider = self._initial_provider_label()
 
@@ -126,7 +144,6 @@ class LLMClient:
         self._gemini_vertex_mode = vertexai
 
     async def _gemini_retry_mode_if_auth_error(self, exc: Exception) -> bool:
-        """If Vertex/AI Studio key mode mismatches on first call, flip once automatically."""
         msg = str(exc).lower()
         if any(tok in msg for tok in ("api key not valid", "api_key_invalid", "401", "403", "unauthenticated")):
             new_mode = not self._gemini_vertex_mode
@@ -135,84 +152,121 @@ class LLMClient:
             return True
         return False
 
-    def _local_headers(self) -> dict[str, str]:
+    def _openai_headers(self, api_key: str | None) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-        key = (self.settings.local_llm_api_key or "").strip()
+        key = (api_key or "").strip()
         if key:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    def _should_try_local(self) -> bool:
-        if not self.settings.has_local_llm:
-            return False
-        if time.monotonic() < self._local_unhealthy_until:
-            return False
-        return True
+    def _in_cooldown(self, provider_id: str) -> bool:
+        return time.monotonic() < self._cooldown_until.get(provider_id, 0.0)
 
-    def _mark_local_failure(self, err: str) -> None:
+    def _mark_failure(self, provider_id: str, err: str) -> None:
         ttl = max(3.0, float(self.settings.local_llm.health_ttl_sec or 15.0))
-        self._local_unhealthy_until = time.monotonic() + ttl
-        self._local_last_error = err[:180]
+        self._cooldown_until[provider_id] = time.monotonic() + ttl
+        self._last_error[provider_id] = err[:180]
 
-    def _mark_local_success(self) -> None:
-        self._local_unhealthy_until = 0.0
-        self._local_last_ok = time.time()
-        self._local_last_error = ""
-        self._last_active_provider = f"{self.settings.local_llm.provider_name} ({self.settings.local_llm.model})"
+    def _mark_success(self, p: AIProviderConfig) -> None:
+        self._cooldown_until.pop(p.id, None)
+        self._last_ok[p.id] = time.time()
+        self._last_error.pop(p.id, None)
+        self._last_active_provider = f"{p.name} ({p.model})" if p.model else p.name
+
+    def list_providers_status(self) -> list[dict[str, Any]]:
+        active_id = (self.settings.llm.active_provider_id or "auto").strip()
+        out: list[dict[str, Any]] = []
+        for p in self._ordered_candidates():
+            key = self.settings.resolve_provider_key(p)
+            has_key = bool(key and len(key.strip()) >= 4)
+            ready = self._is_provider_ready(p)
+            cooldown = self._in_cooldown(p.id)
+            out.append(
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "kind": p.kind,
+                    "base_url": p.base_url,
+                    "model": p.model,
+                    "vision_model": p.vision_model,
+                    "api_key_env": p.api_key_env,
+                    "has_api_key": has_key,
+                    "enabled": p.enabled,
+                    "priority": p.priority,
+                    "disable_thinking": p.disable_thinking,
+                    "is_active_selected": active_id == p.id,
+                    "ready": ready,
+                    "cooldown": cooldown,
+                    "online": bool(ready and not cooldown and self._last_ok.get(p.id, 0) > 0),
+                    "last_error": self._last_error.get(p.id, ""),
+                    "builtin": p.id in ("qwen4_local", "gemini_cloud", "groq_cloud"),
+                }
+            )
+        return out
 
     def get_status(self) -> dict[str, Any]:
-        now_m = time.monotonic()
-        local_enabled = self.settings.has_local_llm
-        local_cooldown = local_enabled and (now_m < self._local_unhealthy_until)
+        providers = self.list_providers_status()
+        selected_live = next((p for p in providers if p["ready"] and not p["cooldown"]), None)
+        if selected_live is None:
+            selected_live = next((p for p in providers if p["ready"]), None)
+
+        local_entry = next((p for p in providers if p["id"] == "qwen4_local"), None)
+        local_enabled = bool(local_entry and local_entry["enabled"] and local_entry["base_url"])
+        local_cooldown = bool(local_entry and local_entry["cooldown"])
         cloud_name = (
             "Gemini"
             if self._gemini is not None
             else ("Groq" if self._groq is not None else "Нет")
         )
-        if local_enabled and not local_cooldown:
-            mode = "local"
-            badge = f"{self.settings.local_llm.provider_name}"
-        elif local_enabled and local_cooldown:
+
+        if local_enabled and local_cooldown and (selected_live is None or selected_live["id"] == "qwen4_local"):
             mode = "fallback"
             badge = f"{cloud_name} (резерв)"
+        elif selected_live and selected_live["kind"] == "openai_compatible":
+            mode = "local"
+            badge = selected_live["name"]
+        elif selected_live:
+            mode = "cloud"
+            badge = selected_live["name"]
         else:
             mode = "cloud"
             badge = cloud_name
+
         return {
             "mode": mode,
             "badge": badge,
             "active_provider": self._last_active_provider,
+            "active_provider_id": self.settings.llm.active_provider_id,
+            "providers": providers,
             "local_enabled": bool(self.settings.local_llm.enabled),
             "local_configured": bool(self.settings.local_llm.base_url.strip()),
-            "local_online": bool(local_enabled and not local_cooldown and self._local_last_ok > 0),
+            "local_online": bool(local_entry and local_entry["online"]),
             "local_cooldown": local_cooldown,
             "local_base_url": self.settings.local_llm.base_url,
             "local_model": self.settings.local_llm.model,
             "local_vision_model": self.settings.local_llm.vision_model,
             "local_provider_name": self.settings.local_llm.provider_name,
-            "local_last_error": self._local_last_error,
+            "local_last_error": self._last_error.get("qwen4_local", ""),
             "fallback_to_cloud": bool(self.settings.local_llm.fallback_to_cloud),
             "cloud_available": bool(self._gemini is not None or self._groq is not None),
             "cloud_provider": cloud_name,
         }
 
-    # ── Vision Analysis (Local Qwen-VL optional -> Gemini Multimodal fallback) ──
+    # ── Vision Analysis ───────────────────────────────────────────────────
 
     async def analyze_image(self, image_path: Path, prompt: str) -> str:
-        """Analyze a desktop screenshot with local Qwen-VL (if configured & online) or Gemini Vision."""
         img_bytes = await asyncio.to_thread(image_path.read_bytes)
         mime = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
 
-        if self._should_try_local() and self.settings.local_llm.vision_model.strip():
-            try:
-                text = await self._analyze_image_local_openai(img_bytes, mime, prompt)
-                self._mark_local_success()
-                return text
-            except Exception as exc:
-                self._mark_local_failure(str(exc))
-                log.warning("Local Qwen Vision failed (%s); falling back to Gemini Vision.", exc)
-                if not self.settings.local_llm.fallback_to_cloud or self._gemini is None:
-                    raise
+        for p in self._ordered_candidates():
+            if p.kind == "openai_compatible" and self._is_provider_ready(p) and not self._in_cooldown(p.id) and p.vision_model.strip():
+                try:
+                    text = await self._analyze_image_openai(p, img_bytes, mime, prompt)
+                    self._mark_success(p)
+                    return text
+                except Exception as exc:
+                    self._mark_failure(p.id, str(exc))
+                    log.warning("Vision provider %s failed (%s); trying next.", p.id, exc)
 
         if self._gemini is None:
             raise RuntimeError("Gemini API key is not configured for Vision analysis.")
@@ -237,11 +291,17 @@ class LLMClient:
                 return await _call()
             raise
 
-    async def _analyze_image_local_openai(self, img_bytes: bytes, mime: str, prompt: str) -> str:
-        base_url = _normalize_openai_base_url(self.settings.local_llm.base_url)
+    async def _analyze_image_openai(
+        self,
+        provider: AIProviderConfig,
+        img_bytes: bytes,
+        mime: str,
+        prompt: str,
+    ) -> str:
+        base_url = _normalize_openai_base_url(provider.base_url)
         b64 = base64.b64encode(img_bytes).decode("ascii")
         payload = {
-            "model": self.settings.local_llm.vision_model.strip() or self.settings.local_llm.model,
+            "model": provider.vision_model.strip() or provider.model,
             "temperature": 0.2,
             "stream": False,
             "messages": [
@@ -263,7 +323,7 @@ class LLMClient:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(
                 f"{base_url}/chat/completions",
-                headers=self._local_headers(),
+                headers=self._openai_headers(self.settings.resolve_provider_key(provider)),
                 json=payload,
             )
             resp.raise_for_status()
@@ -277,7 +337,7 @@ class LLMClient:
                 content = content.split("</think>", 1)[1].strip()
             return content
 
-    # ── Tier 1 / Tier 2 Streaming Turn ────────────────────────────────────
+    # ── Streaming Multi-Provider Turn with Automatic Fallback ─────────────
 
     async def stream_turn(
         self,
@@ -287,133 +347,73 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """Stream a single model turn: Local Qwen 4 first (when online) -> seamless Gemini/Groq fallback."""
-        # 1. Primary local Qwen 4 OpenAI-compatible API (when enabled & reachable)
-        if self._should_try_local():
+        """Try active/prioritized AI providers in order with seamless fallback."""
+        candidates = [p for p in self._ordered_candidates() if self._is_provider_ready(p)]
+        last_exc: Exception | None = None
+
+        for idx, provider in enumerate(candidates):
+            # Skip providers currently in cooldown unless it's the very last option
+            if self._in_cooldown(provider.id) and idx < len(candidates) - 1:
+                continue
+
             yielded_any = False
             try:
-                async for ev in self._stream_local_openai(
-                    model=self.settings.local_llm.model,
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    tools=tools,
-                ):
-                    yielded_any = True
-                    yield ev
-                self._mark_local_success()
-                return
-            except Exception as exc:
-                self._mark_local_failure(str(exc))
-                log.warning(
-                    "Local Qwen (%s) unavailable (%s); %s",
-                    self.settings.local_llm.base_url,
-                    exc,
-                    "falling back to cloud LLM." if (not yielded_any and self.settings.local_llm.fallback_to_cloud) else "aborting.",
-                )
-                if yielded_any or not self.settings.local_llm.fallback_to_cloud:
-                    raise
-
-        # 2. Groq fast Tier 1 (if explicitly chosen)
-        use_groq = (
-            tier == "T1_FAST"
-            and self.settings.llm.tier1_provider == "groq"
-            and self._groq is not None
-        )
-
-        if use_groq:
-            try:
-                self._last_active_provider = f"Groq ({self.settings.llm.groq_fast_model})"
-                async for ev in self._stream_groq(
-                    model=self.settings.llm.groq_fast_model,
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    tools=tools,
-                ):
-                    yield ev
-                return
-            except Exception as exc:
-                log.warning("Groq Tier 1 failed (%s); falling back to Gemini Flash.", exc)
-                if self._gemini is None:
-                    raise
-
-        # 3. Gemini (primary cloud brain & default when local PC is offline)
-        if self._gemini is not None:
-            model = (
-                self.settings.llm.tier2_model
-                if tier == "T2_SMART"
-                else self.settings.llm.gemini_fast_model
-            )
-            self._last_active_provider = f"Gemini ({model})"
-            try:
-                async for ev in self._stream_gemini(
-                    model=model,
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    tools=tools,
-                    disable_thinking=(tier == "T1_FAST"),
-                ):
-                    yield ev
-                return
-            except Exception as exc:
-                err_low = str(exc).lower()
-                is_transient = any(
-                    tok in err_low for tok in ("503", "unavailable", "overloaded", "high demand", "429", "rate")
-                )
-                if tier == "T2_SMART" and model != self.settings.llm.gemini_fast_model:
-                    log.warning("Gemini Pro failed (%s); retrying with Gemini Flash.", exc)
-                    try:
-                        async for ev in self._stream_gemini(
-                            model=self.settings.llm.gemini_fast_model,
-                            system_prompt=system_prompt,
-                            messages=messages,
-                            tools=tools,
-                            disable_thinking=False,
-                        ):
-                            yield ev
-                        return
-                    except Exception as exc2:
-                        exc = exc2
-                elif is_transient:
-                    log.warning("Gemini transient error (%s); retrying once after brief backoff.", exc)
-                    await asyncio.sleep(0.35)
-                    try:
-                        async for ev in self._stream_gemini(
-                            model=model,
-                            system_prompt=system_prompt,
-                            messages=messages,
-                            tools=tools,
-                            disable_thinking=(tier == "T1_FAST"),
-                        ):
-                            yield ev
-                        return
-                    except Exception as exc2:
-                        exc = exc2
-                if self._groq is not None:
-                    log.warning("Gemini failed (%s); falling back to Groq.", exc)
-                    self._last_active_provider = f"Groq ({self.settings.llm.groq_fast_model})"
-                    async for ev in self._stream_groq(
-                        model=self.settings.llm.groq_fast_model,
+                if provider.kind == "openai_compatible":
+                    async for ev in self._stream_openai_compatible(
+                        provider=provider,
                         system_prompt=system_prompt,
                         messages=messages,
                         tools=tools,
                     ):
+                        yielded_any = True
                         yield ev
+                    self._mark_success(provider)
                     return
-                raise
 
-        if self._groq is not None:
-            self._last_active_provider = f"Groq ({self.settings.llm.groq_fast_model})"
-            async for ev in self._stream_groq(
-                model=self.settings.llm.groq_fast_model,
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tools,
-            ):
-                yield ev
-            return
+                if provider.kind == "gemini" and self._gemini is not None:
+                    model = (
+                        self.settings.llm.tier2_model
+                        if tier == "T2_SMART"
+                        else (provider.model or self.settings.llm.gemini_fast_model)
+                    )
+                    async for ev in self._stream_gemini(
+                        model=model,
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=tools,
+                        disable_thinking=(tier == "T1_FAST"),
+                    ):
+                        yielded_any = True
+                        yield ev
+                    self._mark_success(provider)
+                    return
 
+                if provider.kind == "groq" and self._groq is not None:
+                    model = provider.model or self.settings.llm.groq_fast_model
+                    async for ev in self._stream_groq(
+                        model=model,
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=tools,
+                    ):
+                        yielded_any = True
+                        yield ev
+                    self._mark_success(provider)
+                    return
+
+            except Exception as exc:
+                last_exc = exc
+                self._mark_failure(provider.id, str(exc))
+                log.warning("Provider %s (%s) failed: %s", provider.id, provider.name, exc)
+                if yielded_any:
+                    raise
+                if provider.id == "qwen4_local" and not self.settings.local_llm.fallback_to_cloud:
+                    raise
+
+        if last_exc is not None:
+            raise last_exc
         raise RuntimeError(
-            "Ни один LLM-провайдер не доступен (настройте локальный Qwen 4 или GEMINI_API_KEY / GROQ_API_KEY в .env)."
+            "Ни один AI API провайдер не настроен. Добавьте Qwen 4 / OpenAI-compatible API или укажите GEMINI_API_KEY в .env."
         )
 
     @staticmethod
@@ -430,21 +430,20 @@ class LLMClient:
                 payload_msgs.append(m)
         return payload_msgs
 
-    async def _stream_local_openai(
+    async def _stream_openai_compatible(
         self,
         *,
-        model: str,
+        provider: AIProviderConfig,
         system_prompt: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
     ) -> AsyncIterator[StreamEvent]:
-        """Stream OpenAI-compatible SSE chat completions from local Qwen 4 (Ollama/vLLM/llama.cpp)."""
-        base_url = _normalize_openai_base_url(self.settings.local_llm.base_url)
+        base_url = _normalize_openai_base_url(provider.base_url)
         if not base_url:
-            raise RuntimeError("Local LLM base_url is empty")
+            raise RuntimeError(f"Base URL для {provider.name} не указан")
 
         payload: dict[str, Any] = {
-            "model": model,
+            "model": provider.model or "qwen4",
             "messages": self._build_openai_messages(system_prompt, messages),
             "temperature": self.settings.llm.temperature,
             "stream": True,
@@ -463,12 +462,13 @@ class LLMClient:
         tc_acc: dict[int, dict[str, str]] = {}
         in_think = False
         think_buf = ""
+        api_key = self.settings.resolve_provider_key(provider)
 
         async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream(
                 "POST",
                 f"{base_url}/chat/completions",
-                headers=self._local_headers(),
+                headers=self._openai_headers(api_key),
                 json=payload,
             ) as resp:
                 if resp.status_code >= 400:
@@ -476,14 +476,13 @@ class LLMClient:
                     raise RuntimeError(f"HTTP {resp.status_code}: {body}")
 
                 ctype = resp.headers.get("content-type", "").lower()
-                # Handle servers that return a single non-stream JSON response
                 if "application/json" in ctype and "text/event-stream" not in ctype:
                     data = json.loads((await resp.aread()).decode("utf-8", errors="ignore"))
                     choices = data.get("choices") or []
                     if choices:
                         msg = choices[0].get("message") or {}
                         text = str(msg.get("content") or "")
-                        if "</think>" in text:
+                        if provider.disable_thinking and "</think>" in text:
                             text = text.split("</think>", 1)[1]
                         if text:
                             yield StreamEvent(kind="text", text=text)
@@ -492,7 +491,7 @@ class LLMClient:
                             raw_args = fn.get("arguments", "{}")
                             parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                             tc_acc[idx] = {
-                                "id": str(tc.get("id") or f"local_call_{idx}"),
+                                "id": str(tc.get("id") or f"call_{idx}"),
                                 "name": str(fn.get("name") or ""),
                                 "arguments": json.dumps(parsed if isinstance(parsed, dict) else {}),
                             }
@@ -516,7 +515,7 @@ class LLMClient:
                         content = delta.get("content")
                         if content:
                             text_piece = str(content)
-                            if self.settings.local_llm.disable_thinking:
+                            if provider.disable_thinking:
                                 if in_think:
                                     think_buf += text_piece
                                     if "</think>" in think_buf:
@@ -569,7 +568,7 @@ class LLMClient:
                     parsed_args = {}
                 calls.append(
                     ToolCallRequest(
-                        id=item["id"] or f"local_call_{idx}",
+                        id=item["id"] or f"call_{idx}",
                         name=item["name"],
                         arguments=parsed_args if isinstance(parsed_args, dict) else {},
                     )
@@ -800,32 +799,68 @@ class LLMClient:
             else:
                 raise
 
-    # ── Fast Health Checks ────────────────────────────────────────────────
+    # ── Health Checks ─────────────────────────────────────────────────────
 
-    async def ping_local_llm(self, base_url_override: str | None = None) -> tuple[bool, float, str, list[str]]:
-        """Check local Qwen 4 OpenAI-compatible API reachability and list available models."""
-        raw_url = (base_url_override if base_url_override is not None else self.settings.local_llm.base_url).strip()
-        base_url = _normalize_openai_base_url(raw_url)
-        if not base_url:
-            return False, 0.0, "URL локального Qwen не указан", []
+    async def ping_openai_endpoint(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        provider_id: str = "qwen4_local",
+    ) -> tuple[bool, float, str, list[str]]:
+        norm = _normalize_openai_base_url(base_url)
+        if not norm:
+            return False, 0.0, "Адрес API (Base URL) не указан", []
 
         t0 = time.perf_counter()
         timeout = httpx.Timeout(connect=2.5, read=5.0, write=5.0, pool=5.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.get(f"{base_url}/models", headers=self._local_headers())
+                resp = await client.get(f"{norm}/models", headers=self._openai_headers(api_key))
                 ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 if resp.status_code >= 400:
                     return False, ms, f"HTTP {resp.status_code}", []
                 data = resp.json()
                 models = [str(m.get("id", "")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-                self._mark_local_success()
+                self._cooldown_until.pop(provider_id, None)
+                self._last_ok[provider_id] = time.time()
                 summary = f"Онлайн ({len(models)} мод.)" if models else "Онлайн"
-                return True, ms, summary, models[:20]
+                return True, ms, summary, models[:25]
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            self._mark_local_failure(str(exc))
+            self._mark_failure(provider_id, str(exc))
             return False, ms, str(exc), []
+
+    async def ping_local_llm(self, base_url_override: str | None = None) -> tuple[bool, float, str, list[str]]:
+        raw_url = (base_url_override if base_url_override is not None else self.settings.local_llm.base_url).strip()
+        return await self.ping_openai_endpoint(
+            raw_url,
+            api_key=self.settings.local_llm_api_key,
+            provider_id="qwen4_local",
+        )
+
+    async def ping_provider(
+        self,
+        *,
+        provider_id: str | None = None,
+        kind: str = "openai_compatible",
+        base_url: str = "",
+        api_key: str | None = None,
+    ) -> tuple[bool, float, str, list[str]]:
+        if provider_id:
+            for p in self.settings.effective_providers():
+                if p.id == provider_id:
+                    kind = p.kind
+                    base_url = base_url or p.base_url
+                    api_key = api_key if api_key is not None else self.settings.resolve_provider_key(p)
+                    break
+        if kind == "gemini":
+            ok, ms, txt = await self.ping_gemini()
+            return ok, ms, txt, [self.settings.llm.gemini_fast_model]
+        if kind == "groq":
+            ok, ms, txt = await self.ping_groq()
+            return ok, ms, txt, [self.settings.llm.groq_fast_model]
+        return await self.ping_openai_endpoint(base_url, api_key=api_key, provider_id=provider_id or "custom")
 
     async def ping_groq(self) -> tuple[bool, float, str]:
         if self._groq is None:

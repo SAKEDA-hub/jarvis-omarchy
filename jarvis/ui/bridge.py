@@ -14,7 +14,7 @@ from typing import Any
 import psutil
 from PySide6.QtCore import QObject, Signal
 
-from jarvis.config import Settings, load_settings, save_settings
+from jarvis.config import AIProviderConfig, Settings, load_settings, save_settings, upsert_env_secret
 from jarvis.core.engine import JarvisCore
 from jarvis.core.safety import PendingConfirmation
 from jarvis.core.theme_manager import (
@@ -459,18 +459,138 @@ class JarvisDesktopBridge(QObject):
             if self._island is not None:
                 self._island.update(llm_badge=st.get("badge", ""))
 
-    def test_local_llm(self, base_url: str) -> None:
+    def upsert_ai_provider(
+        self,
+        *,
+        provider_id: str,
+        name: str,
+        kind: str,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        priority: int = 1,
+        enabled: bool = True,
+        make_primary: bool = False,
+    ) -> None:
+        import re as _re
+
+        s = self._settings or load_settings()
+        self._settings = s
+        clean_name = name.strip() or "Custom AI"
+        raw_id = provider_id.strip().lower()
+        pid = _re.sub(r"[^a-z0-9_-]", "_", raw_id or clean_name.lower()).strip("_")[:24] or "custom_ai"
+        k = kind.strip().lower()
+        if k not in ("openai_compatible", "gemini", "groq"):
+            k = "openai_compatible"
+
+        api_key_env = ""
+        if api_key.strip():
+            if k == "gemini":
+                api_key_env = "GEMINI_API_KEY"
+            elif k == "groq":
+                api_key_env = "GROQ_API_KEY"
+            elif pid == "qwen4_local":
+                api_key_env = "LOCAL_LLM_API_KEY"
+            else:
+                api_key_env = f"AI_API_KEY_{_re.sub(r'[^A-Z0-9]', '_', pid.upper())}"
+            api_key_env = upsert_env_secret(api_key_env, api_key.strip())
+            if api_key_env == "GEMINI_API_KEY":
+                s.gemini_api_key = api_key.strip()
+            elif api_key_env == "GROQ_API_KEY":
+                s.groq_api_key = api_key.strip()
+            elif api_key_env == "LOCAL_LLM_API_KEY":
+                s.local_llm_api_key = api_key.strip()
+        else:
+            for existing in s.effective_providers():
+                if existing.id == pid:
+                    api_key_env = existing.api_key_env
+                    break
+
+        entry = AIProviderConfig(
+            id=pid,
+            name=clean_name,
+            kind=k,  # type: ignore[arg-type]
+            base_url=base_url.strip(),
+            model=model.strip() or ("qwen4" if k == "openai_compatible" else ""),
+            api_key_env=api_key_env,
+            enabled=bool(enabled),
+            priority=max(1, min(99, int(priority))),
+            disable_thinking=True,
+        )
+        if pid == "qwen4_local":
+            s.local_llm.enabled = entry.enabled
+            s.local_llm.provider_name = entry.name
+            s.local_llm.base_url = entry.base_url
+            s.local_llm.model = entry.model or "qwen4"
+
+        new_list: list[AIProviderConfig] = []
+        replaced = False
+        for ex in s.llm.providers:
+            if ex.id == pid:
+                new_list.append(entry)
+                replaced = True
+            else:
+                new_list.append(ex)
+        if not replaced:
+            new_list.append(entry)
+        s.llm.providers = new_list
+        if make_primary:
+            s.llm.active_provider_id = pid
+
+        save_settings(s)
+        if self._core:
+            self._core.apply_settings_update()
+            st = self._core.llm.get_status()
+            self.llm_status_changed.emit(st)
+            if self._island is not None:
+                self._island.update(llm_badge=st.get("badge", ""))
+
+    def activate_ai_provider(self, provider_id: str) -> None:
+        s = self._settings or load_settings()
+        self._settings = s
+        s.llm.active_provider_id = provider_id.strip() or "auto"
+        save_settings(s)
+        if self._core:
+            self._core.apply_settings_update()
+            st = self._core.llm.get_status()
+            self.llm_status_changed.emit(st)
+            if self._island is not None:
+                self._island.update(llm_badge=st.get("badge", ""))
+
+    def remove_ai_provider(self, provider_id: str) -> None:
+        if provider_id in ("qwen4_local", "gemini_cloud", "groq_cloud"):
+            return
+        s = self._settings or load_settings()
+        self._settings = s
+        s.llm.providers = [p for p in s.llm.providers if p.id != provider_id]
+        if s.llm.active_provider_id == provider_id:
+            s.llm.active_provider_id = "auto"
+        save_settings(s)
+        if self._core:
+            self._core.apply_settings_update()
+            self.llm_status_changed.emit(self._core.llm.get_status())
+
+    def test_ai_provider(self, *, provider_id: str = "", kind: str = "openai_compatible", base_url: str = "", api_key: str = "") -> None:
         if self._core is None or self._loop is None or self._loop.is_closed():
             return
 
         async def _run() -> None:
             if not self._core:
                 return
-            ok, ms, detail, _models = await self._core.llm.ping_local_llm(base_url_override=base_url)
-            self.qwen_test_result.emit(ok, float(ms), detail)
+            ok, ms, detail, models = await self._core.llm.ping_provider(
+                provider_id=provider_id or None,
+                kind=kind,
+                base_url=base_url,
+                api_key=api_key.strip() or None,
+            )
+            extra = f" · {', '.join(models[:3])}" if ok and models else ""
+            self.qwen_test_result.emit(ok, float(ms), f"{detail}{extra}")
             self.llm_status_changed.emit(self._core.llm.get_status())
 
         asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def test_local_llm(self, base_url: str) -> None:
+        self.test_ai_provider(provider_id="qwen4_local", kind="openai_compatible", base_url=base_url)
 
     def refresh_mesh_nodes(self) -> None:
         if self._core is None or self._loop is None or self._loop.is_closed():
@@ -488,14 +608,24 @@ class JarvisDesktopBridge(QObject):
 
         asyncio.run_coroutine_threadsafe(_run(), self._loop)
 
-    def add_mesh_peer(self, peer_id: str, name: str, url: str) -> None:
+    def add_mesh_peer(self, peer_id: str, name: str, url: str, aliases: str = "", token: str = "") -> None:
+        import re as _re
+
         if self._core is None or not url.strip():
             return
+        clean_id = _re.sub(r"[^a-z0-9_-]", "_", (peer_id or "pc").strip().lower()).strip("_") or "pc"
+        alias_list = [a.strip() for a in aliases.split(",") if a.strip()] if aliases.strip() else (
+            ["пк", "комп", "компьютер", "pc"] if clean_id == "pc" else []
+        )
+        token_env = ""
+        if token.strip():
+            token_env = upsert_env_secret(f"JARVIS_NODE_TOKEN_{clean_id.upper()}", token.strip())
         self._core.mesh.upsert_peer(
-            peer_id=peer_id or "pc",
-            name=name or "Основной ПК",
+            peer_id=clean_id,
+            name=name.strip() or "Основной ПК",
             url=url.strip(),
-            aliases=["пк", "комп", "компьютер", "pc"] if (peer_id or "pc").lower() == "pc" else [],
+            aliases=alias_list,
+            token_env=token_env,
             capabilities=["desktop_control", "qwen4"],
         )
         self.refresh_mesh_nodes()

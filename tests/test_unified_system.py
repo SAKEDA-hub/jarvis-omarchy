@@ -14,7 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from jarvis.config import LocalLLMConfig, NodeMeshConfig, PeerNodeConfig, Settings, load_settings, save_settings
+from jarvis.config import AIProviderConfig, LocalLLMConfig, NodeMeshConfig, PeerNodeConfig, Settings, load_settings, save_settings, upsert_env_secret
 from jarvis.core.llm import LLMClient
 from jarvis.core.mesh import MeshManager
 from jarvis.core.theme_manager import PRESETS, build_theme, derive_palette, resolve_preset_key
@@ -44,21 +44,40 @@ def test_theme_manager() -> None:
 def test_config_no_secrets_saved() -> None:
     with tempfile.TemporaryDirectory() as td:
         cfg_path = Path(td) / "config.yaml"
+        env_path = Path(td) / ".env"
+        env_var = upsert_env_secret("AI_API_KEY_DEEPSEEK", "sk-deepseek-test-99999", env_path=env_path)
+        assert env_var == "AI_API_KEY_DEEPSEEK"
+        assert "sk-deepseek-test-99999" in env_path.read_text(encoding="utf-8")
+
         s = Settings(
             gemini_api_key="AIzaFakeSecretKey12345",
             groq_api_key="gsk_FakeSecretKey12345",
             local_llm_api_key="sk-local-secret-12345",
             mesh_token="mesh-secret-token-12345",
         )
+        s.llm.providers = [
+            AIProviderConfig(
+                id="deepseek",
+                name="DeepSeek",
+                kind="openai_compatible",
+                base_url="https://api.deepseek.com/v1",
+                model="deepseek-chat",
+                api_key_env=env_var,
+                priority=5,
+            )
+        ]
         save_settings(s, cfg_path)
         raw = cfg_path.read_text(encoding="utf-8")
         assert "AIzaFakeSecretKey12345" not in raw
         assert "gsk_FakeSecretKey12345" not in raw
         assert "sk-local-secret-12345" not in raw
         assert "mesh-secret-token-12345" not in raw
-        loaded = load_settings(cfg_path, env_path=Path(td) / "nonexistent.env")
+        assert "sk-deepseek-test-99999" not in raw
+        loaded = load_settings(cfg_path, env_path=env_path)
         assert loaded.ui.chat_open_by_default is False
         assert loaded.local_llm.fallback_to_cloud is True
+        ids = [p.id for p in loaded.effective_providers()]
+        assert "qwen4_local" in ids and "deepseek" in ids and "gemini_cloud" in ids
     print("✓ config_no_secrets_saved passed")
 
 

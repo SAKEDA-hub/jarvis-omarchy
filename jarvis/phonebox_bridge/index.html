@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>J.A.R.V.I.S. — Minimal Stark HUD</title>
+<title>J.A.R.V.I.S. — Stark Core</title>
 <style>
   :root {
     --bg: #02070d;
@@ -25,7 +25,7 @@
     color: var(--text); font-family: var(--mono); overflow: hidden;
   }
 
-  /* ===== Dynamic Stark Environments (synced with PhoneBox & Desktop HUD) ===== */
+  /* ===== Dynamic Stark Environments (synced live across all devices) ===== */
   .env-layer { position: fixed; inset: 0; pointer-events: none; z-index: 0; transition: opacity .35s; }
   body[data-env="hex"] .env-layer {
     opacity: .24;
@@ -61,24 +61,23 @@
     position: relative; z-index: 1;
     width: 100%; height: 100%;
     display: flex; flex-direction: column;
-    padding: 8px 10px;
+    padding: 8px 12px;
     gap: 6px;
   }
 
-  /* Subtle top telemetry hairline */
   .top-strip {
     display: flex; align-items: center; justify-content: space-between;
     gap: 8px; flex-shrink: 0;
   }
   .meta-pill {
     display: inline-flex; align-items: center; gap: 6px;
-    font-size: 9px; letter-spacing: .14em; text-transform: uppercase;
-    padding: 4px 9px;
+    font-size: 9px; letter-spacing: .16em; text-transform: uppercase;
+    padding: 4px 10px;
     color: var(--muted);
-    background: rgba(var(--bg-rgb), .72);
-    border: 1px solid rgba(var(--accent-rgb), .28);
+    background: rgba(var(--bg-rgb), .74);
+    border: 1px solid rgba(var(--accent-rgb), .30);
     clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 62vw;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 65vw;
   }
   .meta-pill b { color: var(--ice); font-weight: 700; }
   .meta-dot {
@@ -87,7 +86,7 @@
   }
   .meta-dot.local { background: #34d399; box-shadow: 0 0 7px #34d399; }
 
-  /* Centerpiece Reactor Stage (clean, zero clutter) */
+  /* ===== Centerpiece Tap-To-Listen Arc Reactor ===== */
   .stage {
     flex: 1; min-height: 0;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -95,37 +94,55 @@
   }
   .reactor-wrap {
     position: relative;
-    width: min(210px, 50vh, 52vw);
+    width: min(215px, 52vh, 54vw);
     aspect-ratio: 1 / 1;
     display: flex; align-items: center; justify-content: center;
-    cursor: pointer;
+    cursor: pointer; user-select: none;
   }
+  .reactor-wrap:active .reactor-svg { transform: scale(.96); }
   .reactor-wrap .sonar {
     position: absolute; inset: 8%; border-radius: 50%;
     border: 2px solid var(--accent); opacity: 0; pointer-events: none;
   }
-  .glow { filter: drop-shadow(0 0 8px rgba(var(--accent-rgb),.78)); transition: filter .25s; }
-  .reactor-svg { width: 100%; height: 100%; position: relative; z-index: 2; transition: transform .25s; }
+  .glow { filter: drop-shadow(0 0 9px rgba(var(--accent-rgb),.80)); transition: filter .25s; }
+  .reactor-svg { width: 100%; height: 100%; position: relative; z-index: 2; transition: transform .18s; }
+  .reactor-hint {
+    position: absolute; bottom: -2px;
+    font-size: 8px; letter-spacing: .20em; text-transform: uppercase;
+    color: var(--muted); opacity: .82; pointer-events: none;
+  }
 
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes spinr { to { transform: rotate(-360deg); } }
-  @keyframes breathe { 0%,100% { transform: scale(1); opacity: .80; } 50% { transform: scale(1.06); opacity: 1; } }
+  @keyframes breathe { 0%,100% { transform: scale(1); opacity: .82; } 50% { transform: scale(1.06); opacity: 1; } }
   @keyframes speakPulse {
-    0%, 100% { transform: scale(1); filter: drop-shadow(0 0 10px rgba(var(--accent-rgb),.85)); }
-    50% { transform: scale(1.10); filter: drop-shadow(0 0 24px rgba(var(--accent-rgb),1)); }
+    0%, 100% { transform: scale(1); filter: drop-shadow(0 0 10px rgba(var(--accent-rgb),.88)); }
+    50% { transform: scale(1.10); filter: drop-shadow(0 0 26px rgba(var(--accent-rgb),1)); }
+  }
+  @keyframes listenPulse {
+    0%, 100% { transform: scale(1.02); filter: drop-shadow(0 0 14px var(--ice)); }
+    50% { transform: scale(1.12); filter: drop-shadow(0 0 28px var(--accent)); }
   }
   @keyframes busyPulse {
     0%, 100% { transform: scale(1); filter: drop-shadow(0 0 8px rgba(var(--accent-rgb),.75)); }
     50% { transform: scale(1.06); filter: drop-shadow(0 0 18px rgba(var(--accent-rgb),1)); }
   }
   @keyframes sonarWave {
-    0% { transform: scale(.86); opacity: .9; }
-    100% { transform: scale(1.42); opacity: 0; }
+    0% { transform: scale(.86); opacity: .95; }
+    100% { transform: scale(1.46); opacity: 0; }
   }
   .spin { transform-origin: center; animation: spin 24s linear infinite; }
   .spin-r { transform-origin: center; animation: spinr 15s linear infinite; }
   .spin-f { transform-origin: center; animation: spin 8s linear infinite; }
   .core-pulse { transform-origin: center; animation: breathe 2.6s ease-in-out infinite; }
+
+  .orb-listen .spin { animation-duration: 5s; }
+  .orb-listen .spin-r { animation-duration: 3.5s; }
+  .orb-listen .spin-f { animation-duration: 1.8s; }
+  .orb-listen .reactor-svg { animation: listenPulse .72s ease-in-out infinite; }
+  .orb-listen .sonar.s1 { border-color: var(--ice); animation: sonarWave 1.1s ease-out infinite; }
+  .orb-listen .sonar.s2 { border-color: var(--accent); animation: sonarWave 1.1s ease-out .38s infinite; }
+  .orb-listen .ring-accent { stroke: var(--ice); }
 
   .orb-busy .spin { animation-duration: 6s; }
   .orb-busy .spin-r { animation-duration: 4s; }
@@ -143,7 +160,8 @@
   .orb-speak .ring-accent { stroke: var(--ice); }
 
   .wave { display: flex; gap: 3px; align-items: center; height: 18px; }
-  .wave i { width: 3px; height: 4px; background: var(--accent); box-shadow: 0 0 6px var(--accent); border-radius: 2px; transition: height .15s; }
+  .wave i { width: 3px; height: 4px; background: var(--accent); box-shadow: 0 0 6px var(--accent); border-radius: 1px; transition: height .12s; }
+  .orb-listen .wave i { animation: wv .42s ease-in-out infinite; background: var(--ice); }
   .orb-speak .wave i { animation: wv .55s ease-in-out infinite; background: var(--ice); }
   .orb-busy .wave i { animation: wv .85s ease-in-out infinite; }
   @keyframes wv { 0%,100% { height: 4px; } 50% { height: 18px; } }
@@ -151,14 +169,18 @@
   .status-row { display: flex; align-items: center; gap: 8px; }
   .brand { font-size: 12px; letter-spacing: .28em; color: var(--ice); font-weight: 700; }
   .pill {
-    display: inline-flex; align-items: center; gap: 5px;
+    display: inline-flex; align-items: center; gap: 6px;
     font-size: 9px; letter-spacing: .16em; text-transform: uppercase;
-    padding: 3px 9px; border-radius: 999px;
+    padding: 3px 10px;
     color: var(--accent); border: 1px solid rgba(var(--accent-rgb),.48);
-    background: rgba(var(--accent-rgb),.09);
+    background: rgba(var(--accent-rgb),.10);
+    clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%);
   }
   .pill .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 6px var(--accent); }
-  .orb-speak .pill, .orb-busy .pill { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.22); }
+  .orb-listen .pill, .orb-speak .pill, .orb-busy .pill {
+    color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.26);
+  }
+  .orb-listen .pill .dot { background: var(--ice); box-shadow: 0 0 9px var(--ice); }
 
   .subtitle {
     max-width: min(560px, 90vw);
@@ -170,10 +192,10 @@
   }
   .subtitle.live { color: var(--ice); }
 
-  /* Safety Confirmation Overlay (always visible even with chat closed) */
+  /* Safety Confirmation Banner */
   .safety-bar {
     display: none; align-items: center; justify-content: space-between; gap: 8px;
-    background: rgba(var(--bg-rgb),.94); border: 1px solid var(--accent);
+    background: rgba(var(--bg-rgb),.95); border: 1px solid var(--accent);
     box-shadow: 0 0 18px rgba(var(--accent-rgb),.28);
     padding: 7px 10px; flex-shrink: 0;
   }
@@ -181,13 +203,13 @@
   .safety-text { font-size: 11px; line-height: 1.3; color: var(--ice); flex: 1; }
   .safety-btns { display: flex; gap: 6px; flex-shrink: 0; }
   .btn-ok, .btn-no {
-    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .1em;
+    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .12em;
     text-transform: uppercase; padding: 6px 10px; cursor: pointer;
   }
   .btn-ok { background: rgba(var(--accent-rgb),.28); color: var(--ice); border: 1px solid var(--accent); }
   .btn-no { background: rgba(var(--bg-rgb),.65); color: var(--muted); border: 1px solid rgba(var(--accent-rgb),.4); }
 
-  /* ===== Bottom Plaque Dock (Chat CLOSED by default — opens on plaque tap!) ===== */
+  /* ===== Minimalist Bottom Plaque Bar (ZERO emojis, clean futuristic buttons) ===== */
   .dock {
     display: flex; align-items: center; justify-content: center;
     gap: 6px; flex-shrink: 0; flex-wrap: wrap;
@@ -196,69 +218,71 @@
     position: relative;
     display: inline-flex; align-items: center; gap: 6px;
     font-family: var(--mono); font-size: 10px; font-weight: 700;
-    letter-spacing: .14em; text-transform: uppercase;
-    padding: 7px 13px; cursor: pointer;
+    letter-spacing: .16em; text-transform: uppercase;
+    padding: 7px 14px; cursor: pointer;
     color: var(--ice);
-    background: linear-gradient(180deg, rgba(var(--accent-rgb),.14), rgba(var(--bg-rgb),.82));
-    border: 1px solid rgba(var(--accent-rgb),.46);
+    background: linear-gradient(180deg, rgba(var(--accent-rgb),.14), rgba(var(--bg-rgb),.84));
+    border: 1px solid rgba(var(--accent-rgb),.44);
     clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-    transition: background .2s, border-color .2s;
+    transition: background .18s, border-color .18s;
   }
+  .plaque svg { width: 12px; height: 12px; stroke: var(--accent); fill: none; stroke-width: 1.8; flex-shrink: 0; }
   .plaque.primary {
     border-color: var(--accent);
-    background: linear-gradient(180deg, rgba(var(--accent-rgb),.26), rgba(var(--bg-rgb),.86));
-    box-shadow: 0 0 12px rgba(var(--accent-rgb),.22);
+    background: linear-gradient(180deg, rgba(var(--accent-rgb),.24), rgba(var(--bg-rgb),.86));
   }
   .plaque.active {
     border-color: var(--ice);
-    background: rgba(var(--accent-rgb),.32);
+    background: rgba(var(--accent-rgb),.34);
     color: #fff;
   }
+  .plaque.active svg { stroke: #fff; }
   .plaque .unread {
     display: none; width: 6px; height: 6px; border-radius: 50%;
     background: var(--ice); box-shadow: 0 0 8px var(--accent);
   }
   .plaque.has-unread .unread { display: inline-block; }
 
-  /* ===== Collapsible Stark Drawers (Chat / Style / Devices) ===== */
+  /* ===== Collapsible Stark Drawers ===== */
   .drawer-backdrop {
     position: fixed; inset: 0; z-index: 9;
-    background: rgba(0, 0, 0, .52);
-    opacity: 0; pointer-events: none; transition: opacity .22s;
+    background: rgba(0, 0, 0, .56);
+    opacity: 0; pointer-events: none; transition: opacity .2s;
   }
   .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
 
   .drawer {
-    position: fixed; left: 8px; right: 8px; bottom: 8px; top: 10%;
+    position: fixed; left: 8px; right: 8px; bottom: 8px; top: 8%;
     z-index: 10;
-    display: flex; flex-direction: column; gap: 7px;
-    padding: 10px 12px;
-    background: linear-gradient(180deg, rgba(var(--bg-rgb),.95), rgba(var(--bg-rgb),.98));
-    border: 1px solid rgba(var(--accent-rgb),.55);
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 11px 13px;
+    background: linear-gradient(180deg, rgba(var(--bg-rgb),.96), rgba(var(--bg-rgb),.99));
+    border: 1px solid rgba(var(--accent-rgb),.58);
     clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
     transform: translateY(108%); opacity: 0; pointer-events: none;
-    transition: transform .24s cubic-bezier(.22,1,.36,1), opacity .2s;
+    transition: transform .22s cubic-bezier(.22,1,.36,1), opacity .18s;
   }
   .drawer.open { transform: translateY(0); opacity: 1; pointer-events: auto; }
-  .drawer.compact { top: auto; max-height: 82%; }
+  .drawer.compact { top: auto; max-height: 86%; }
 
   .drawer-hdr {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
-    border-bottom: 1px solid rgba(var(--accent-rgb),.22); padding-bottom: 6px;
+    border-bottom: 1px solid rgba(var(--accent-rgb),.24); padding-bottom: 7px;
   }
   .drawer-title { font-size: 10px; letter-spacing: .2em; color: var(--muted); text-transform: uppercase; }
   .drawer-title b { color: var(--accent); }
   .drawer-actions { display: flex; gap: 6px; align-items: center; }
 
   .btn-mini {
-    font-family: var(--mono); font-size: 9px; letter-spacing: .1em; text-transform: uppercase;
-    padding: 4px 8px; cursor: pointer;
+    font-family: var(--mono); font-size: 9px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
+    padding: 5px 9px; cursor: pointer;
     color: var(--ice); background: rgba(var(--accent-rgb),.12);
-    border: 1px solid rgba(var(--accent-rgb),.4);
+    border: 1px solid rgba(var(--accent-rgb),.42);
   }
   .btn-mini.on { border-color: var(--accent); background: rgba(var(--accent-rgb),.28); }
+  .btn-mini.danger { border-color: rgba(255,90,90,.55); color: #ffb4b4; background: rgba(140,20,25,.28); }
 
-  /* Chat content inside drawer */
+  /* Chat drawer */
   .chat {
     flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
     padding: 2px; -webkit-overflow-scrolling: touch; touch-action: pan-y;
@@ -277,65 +301,77 @@
     background: rgba(var(--accent-rgb),.12); border-left: 2px solid var(--accent);
   }
   .msg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
-  .msg-meta { font-size: 9px; letter-spacing: .1em; color: var(--accent); }
+  .msg-meta { font-size: 9px; letter-spacing: .12em; color: var(--accent); text-transform: uppercase; }
   .play-btn {
-    font-family: var(--mono); background: rgba(var(--accent-rgb),.14); border: 1px solid rgba(var(--accent-rgb),.4);
-    color: var(--ice); padding: 2px 6px; font-size: 9px; cursor: pointer;
+    font-family: var(--mono); background: rgba(var(--accent-rgb),.16); border: 1px solid rgba(var(--accent-rgb),.45);
+    color: var(--ice); padding: 2px 7px; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; cursor: pointer;
   }
 
   .quick { display: flex; gap: 5px; overflow-x: auto; flex-shrink: 0; touch-action: pan-x; }
   .q-btn {
-    font-family: var(--mono); flex: 0 0 auto; font-size: 9px; letter-spacing: .1em; text-transform: uppercase;
-    padding: 5px 8px; color: var(--accent); border: 1px solid rgba(var(--accent-rgb),.34);
+    font-family: var(--mono); flex: 0 0 auto; font-size: 9px; letter-spacing: .12em; text-transform: uppercase;
+    padding: 5px 9px; color: var(--accent); border: 1px solid rgba(var(--accent-rgb),.34);
     background: rgba(var(--accent-rgb),.05); cursor: pointer; white-space: nowrap;
   }
-  .q-btn.hot { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.16); }
+  .q-btn.hot { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.18); }
 
   .composer { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
-  .input {
-    font-family: var(--mono); flex: 1; min-width: 0;
-    background: rgba(0,0,0,.52); color: var(--ice);
-    border: 1px solid rgba(var(--accent-rgb),.4); padding: 7px 10px; font-size: 12px; outline: none; min-height: 34px;
+  .input, .select {
+    font-family: var(--mono); width: 100%; min-width: 0;
+    background: rgba(0,0,0,.56); color: var(--ice);
+    border: 1px solid rgba(var(--accent-rgb),.40); padding: 7px 10px; font-size: 11.5px; outline: none; min-height: 34px;
   }
-  .input:focus { border-color: var(--accent); }
+  .input:focus, .select:focus { border-color: var(--accent); }
   .send {
     font-family: var(--mono); background: rgba(var(--accent-rgb),.24); color: var(--ice);
-    border: 1px solid var(--accent); padding: 0 13px; min-height: 34px;
-    font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; cursor: pointer;
+    border: 1px solid var(--accent); padding: 0 14px; min-height: 34px; flex-shrink: 0;
+    font-size: 10px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; cursor: pointer;
     clip-path: polygon(7px 0, 100% 0, calc(100% - 7px) 100%, 0 100%);
   }
   .send:disabled { opacity: .4; cursor: not-allowed; }
 
-  /* Style & Devices drawer grids */
-  .scroll-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 9px; padding-right: 2px; }
+  /* Drawers body & forms */
+  .scroll-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 2px; }
   .st-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .st-lbl { font-size: 9px; letter-spacing: .15em; color: var(--muted); width: 52px; flex-shrink: 0; text-transform: uppercase; }
+  .st-lbl { font-size: 9px; letter-spacing: .15em; color: var(--muted); width: 64px; flex-shrink: 0; text-transform: uppercase; }
   .sw { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
   .sw.on { border-color: #fff; box-shadow: 0 0 8px currentColor; }
-  .color-pick { width: 28px; height: 22px; border: 1px solid rgba(var(--accent-rgb),.5); background: transparent; cursor: pointer; padding: 0; }
+  .color-pick { width: 30px; height: 22px; border: 1px solid rgba(var(--accent-rgb),.5); background: transparent; cursor: pointer; padding: 0; }
   .st-chip {
-    font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase;
-    padding: 5px 8px; color: var(--muted); border: 1px solid rgba(var(--accent-rgb),.28);
+    font-family: var(--mono); font-size: 9px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+    padding: 5px 9px; color: var(--muted); border: 1px solid rgba(var(--accent-rgb),.28);
     background: rgba(var(--accent-rgb),.05); cursor: pointer;
   }
-  .st-chip.on { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.22); }
+  .st-chip.on { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.24); }
 
   .section-box {
-    border: 1px solid rgba(var(--accent-rgb),.26);
+    border: 1px solid rgba(var(--accent-rgb),.28);
     background: rgba(var(--accent-rgb),.05);
-    padding: 8px 9px; display: flex; flex-direction: column; gap: 6px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 7px;
   }
-  .node-card {
+  .field-lbl {
+    font-size: 9px; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 3px; display: block;
+  }
+  .field-hint { font-size: 9px; color: var(--muted); opacity: .82; line-height: 1.38; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  @media (max-width: 500px) { .form-grid { grid-template-columns: 1fr; } }
+
+  .item-card {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 8px; border: 1px solid rgba(var(--accent-rgb),.28);
-    background: rgba(var(--bg-rgb),.7); cursor: pointer;
+    padding: 7px 9px; border: 1px solid rgba(var(--accent-rgb),.28);
+    background: rgba(var(--bg-rgb),.74);
   }
-  .node-card.selected { border-color: var(--accent); background: rgba(var(--accent-rgb),.18); }
-  .node-info { min-width: 0; }
-  .node-name { font-size: 11px; color: var(--ice); font-weight: 700; }
-  .node-sub { font-size: 9px; color: var(--muted); margin-top: 2px; }
-  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  @media (max-width: 480px) { .form-grid { grid-template-columns: 1fr; } }
+  .item-card.selected { border-color: var(--accent); background: rgba(var(--accent-rgb),.18); }
+  .item-info { min-width: 0; flex: 1; }
+  .item-name { font-size: 11px; color: var(--ice); font-weight: 700; letter-spacing: .04em; }
+  .item-sub { font-size: 9px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .item-btns { display: flex; gap: 5px; flex-wrap: wrap; flex-shrink: 0; }
+  .badge-tag {
+    display: inline-block; font-size: 8px; letter-spacing: .12em; text-transform: uppercase;
+    padding: 1px 5px; margin-left: 6px;
+    border: 1px solid rgba(var(--accent-rgb),.5); color: var(--accent);
+  }
 
   .err {
     color: var(--ice); background: rgba(var(--accent-rgb),.2); border-left: 2px solid var(--accent);
@@ -347,7 +383,7 @@
 <div class="env-layer"></div>
 
 <div class="shell">
-  <!-- Minimal top status strip -->
+  <!-- Minimal top telemetry strip -->
   <div class="top-strip">
     <div class="meta-pill" id="nodePill">
       <span class="meta-dot" id="llmDot"></span>
@@ -356,9 +392,9 @@
     <div class="meta-pill" id="presetBadge">MARK VII</div>
   </div>
 
-  <!-- Clean Full-Focus Arc Reactor Stage -->
+  <!-- Full-Focus Tap-To-Listen Arc Reactor Stage -->
   <div class="stage" id="orbWrap">
-    <div class="reactor-wrap" id="reactorTap" title="Нажми, чтобы повторить ответ">
+    <div class="reactor-wrap" id="reactorTap" title="Нажмите на ядро, чтобы Джарвис начал слушать">
       <div class="sonar s1"></div>
       <div class="sonar s2"></div>
       <svg class="reactor-svg glow" viewBox="0 0 200 200">
@@ -386,6 +422,7 @@
         <polygon points="100,72 124,114 76,114" fill="none" stroke="var(--ice)" stroke-width="2.2"/>
         <circle class="core-pulse" cx="100" cy="100" r="35" fill="url(#core2)"/>
       </svg>
+      <div class="reactor-hint" id="reactorHint">НАЖМИТЕ ДЛЯ ГОЛОСА</div>
     </div>
 
     <div class="wave">
@@ -399,12 +436,12 @@
       <span class="pill"><span class="dot"></span><span id="statusText">НА СВЯЗИ</span></span>
     </div>
 
-    <div class="subtitle" id="lastSubtitle" title="Нажми, чтобы открыть чат">
-      Готов к командам, сэр. Нажми «Чат» или микрофон.
+    <div class="subtitle" id="lastSubtitle">
+      Нажмите на ядро реактора для голосовой команды или откройте плашку ЧАТ.
     </div>
   </div>
 
-  <!-- Safety Banner (always visible when confirmation is needed) -->
+  <!-- Safety Confirmation Banner -->
   <div id="safetyBar" class="safety-bar">
     <div id="safetyText" class="safety-text"></div>
     <div class="safety-btns">
@@ -415,32 +452,42 @@
 
   <div id="errBox" class="err"></div>
 
-  <!-- Minimalist Bottom Plaque Bar (Chat closed by default) -->
+  <!-- Minimalist Bottom Plaque Bar (ZERO emojis — crisp SVG + technical labels) -->
   <div class="dock">
     <button id="chatPlaque" class="plaque primary" type="button">
-      <span>💬 ЧАТ</span><span class="unread"></span>
+      <svg viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 3V5z"/></svg>
+      <span>ЧАТ</span><span class="unread"></span>
     </button>
-    <button id="devicesPlaque" class="plaque" type="button">🖥 УЗЛЫ</button>
-    <button id="stylePlaque" class="plaque" type="button">🎨 СТИЛЬ</button>
-    <button id="audioBtn" class="plaque" type="button">🔊 Тел.</button>
+    <button id="apiPlaque" class="plaque" type="button">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/></svg>
+      <span>ИИ / API</span>
+    </button>
+    <button id="devicesPlaque" class="plaque" type="button">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M8 20h8M12 16v4"/></svg>
+      <span>УЗЛЫ</span>
+    </button>
+    <button id="stylePlaque" class="plaque" type="button">
+      <svg viewBox="0 0 24 24"><polygon points="12,2 21,7 21,17 12,22 3,17 3,7"/></svg>
+      <span>СТИЛЬ</span>
+    </button>
+    <button id="audioBtn" class="plaque" type="button">ЗВУК: ТЕЛ</button>
   </div>
 </div>
 
-<!-- Backdrop -->
 <div id="backdrop" class="drawer-backdrop"></div>
 
-<!-- 1. COLLAPSIBLE CHAT DRAWER (closed by default) -->
+<!-- 1. COLLAPSIBLE CHAT DRAWER (CLOSED BY DEFAULT) -->
 <div id="chatDrawer" class="drawer">
   <div class="drawer-hdr">
-    <div class="drawer-title"><b>COMMS</b> · <span id="chatTargetLbl">НОУТБУК</span></div>
+    <div class="drawer-title"><b>КАНАЛ СВЯЗИ</b> · <span id="chatTargetLbl">НОУТБУК</span></div>
     <div class="drawer-actions">
       <button id="clearBtn" class="btn-mini" type="button">Очистить</button>
-      <button class="btn-mini" data-close-drawer type="button">✕ Скрыть</button>
+      <button class="btn-mini" data-close-drawer type="button">Скрыть</button>
     </div>
   </div>
 
   <div id="chat" class="chat">
-    <div class="empty">Нажми микрофон или введи команду.<br>Джарвис ответит голосом, сэр.</div>
+    <div class="empty">Нажмите на реактор для голоса или введите команду ниже, сэр.</div>
   </div>
 
   <div class="quick" id="quickBar">
@@ -454,19 +501,131 @@
 
   <form id="cmdForm" class="composer">
     <input id="cmdInput" class="input" type="text" placeholder="Команда для Джарвиса..." autocomplete="off">
-    <button id="sendBtn" class="send" type="submit">Send</button>
+    <button id="sendBtn" class="send" type="submit">ОТПРАВИТЬ</button>
   </form>
 </div>
 
-<!-- 2. UNIFIED STARK STYLE DRAWER (syncs PhoneBox + Desktop HUD + Island + Mesh) -->
+<!-- 2. UNIVERSAL AI API PROVIDERS DRAWER (QWEN 4 + ANY OTHER AI APIs) -->
+<div id="apiDrawer" class="drawer compact">
+  <div class="drawer-hdr">
+    <div class="drawer-title"><b>НЕЙРОСЕТИ И API</b> · АВТО-РЕЗЕРВ</div>
+    <div class="drawer-actions">
+      <button id="autoProviderBtn" class="btn-mini" type="button">Авто-выбор</button>
+      <button class="btn-mini" data-close-drawer type="button">Закрыть</button>
+    </div>
+  </div>
+  <div class="scroll-body">
+    <div class="section-box">
+      <div class="drawer-title"><b>ПОДКЛЮЧЁННЫЕ ПРОВАЙДЕРЫ</b> (приоритет сверху вниз)</div>
+      <div id="providersList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <div id="apiStatusMsg" class="field-hint"></div>
+    </div>
+
+    <div class="section-box">
+      <div class="drawer-title"><b>ДОБАВИТЬ ИЛИ ОБНОВИТЬ API НЕЙРОСЕТИ</b></div>
+      <div class="field-hint">
+        Поддерживается любой OpenAI-совместимый API: локальный Qwen 4 (Ollama / llama.cpp / vLLM на вашем ПК), DeepSeek, OpenRouter, LM Studio, а также Gemini и Groq. Ключ сохраняется только в локальный .env.
+      </div>
+      <div class="form-grid">
+        <div>
+          <label class="field-lbl" for="provName">Название</label>
+          <input id="provName" class="input" type="text" placeholder="Qwen 4 (Основной ПК)">
+        </div>
+        <div>
+          <label class="field-lbl" for="provKind">Протокол API</label>
+          <select id="provKind" class="select">
+            <option value="openai_compatible">OpenAI-совместимый (Qwen 4 / Ollama / DeepSeek)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="groq">Groq Cloud</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-lbl" for="provUrl">Адрес API (Base URL)</label>
+          <input id="provUrl" class="input" type="text" placeholder="http://192.168.1.50:11434/v1">
+        </div>
+        <div>
+          <label class="field-lbl" for="provModel">Имя модели</label>
+          <input id="provModel" class="input" type="text" placeholder="qwen4">
+        </div>
+        <div>
+          <label class="field-lbl" for="provKey">API-ключ (пусто для локального Qwen)</label>
+          <input id="provKey" class="input" type="password" placeholder="Опционально (сохранится в .env)">
+        </div>
+        <div>
+          <label class="field-lbl" for="provPriority">Приоритет (1 = главная)</label>
+          <input id="provPriority" class="input" type="number" min="1" max="99" value="1">
+        </div>
+      </div>
+      <input id="provId" type="hidden" value="">
+      <div class="st-row" style="justify-content:space-between;margin-top:2px;">
+        <button id="provNewBtn" class="btn-mini" type="button">Новый слот</button>
+        <div style="display:flex;gap:6px;">
+          <button id="provTestBtn" class="btn-mini" type="button">Проверить связь</button>
+          <button id="provSaveBtn" class="btn-mini on" type="button">Сохранить API</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 3. MULTI-DEVICE MESH DRAWER -->
+<div id="devicesDrawer" class="drawer compact">
+  <div class="drawer-hdr">
+    <div class="drawer-title"><b>УСТРОЙСТВА MESH</b> · ВЫБОР ЦЕЛИ</div>
+    <div class="drawer-actions">
+      <button id="refreshNodesBtn" class="btn-mini" type="button">Обновить</button>
+      <button class="btn-mini" data-close-drawer type="button">Закрыть</button>
+    </div>
+  </div>
+  <div class="scroll-body">
+    <div class="section-box">
+      <div class="drawer-title"><b>АКТИВНЫЕ УСТРОЙСТВА</b> (нажмите, чтобы выбрать цель команд)</div>
+      <div id="nodesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+
+    <div class="section-box">
+      <div class="drawer-title"><b>ПОДКЛЮЧИТЬ НОВОЕ УСТРОЙСТВО (OMARCHY PC / НОУТБУК)</b></div>
+      <div class="field-hint">
+        Укажите локальный IP и порт 8777 второго компьютера с запущенным jarvis-phonebox.service. После добавления можно говорить «На компе открой ...».
+      </div>
+      <div class="form-grid">
+        <div>
+          <label class="field-lbl" for="peerName">Название устройства</label>
+          <input id="peerName" class="input" type="text" placeholder="Основной ПК">
+        </div>
+        <div>
+          <label class="field-lbl" for="peerId">Код узла (ID)</label>
+          <input id="peerId" class="input" type="text" placeholder="pc">
+        </div>
+        <div>
+          <label class="field-lbl" for="peerUrl">Адрес узла (http://IP:8777)</label>
+          <input id="peerUrl" class="input" type="text" placeholder="http://192.168.1.50:8777">
+        </div>
+        <div>
+          <label class="field-lbl" for="peerAliases">Голосовые имена (через запятую)</label>
+          <input id="peerAliases" class="input" type="text" placeholder="пк, комп, компьютер">
+        </div>
+      </div>
+      <div>
+        <label class="field-lbl" for="peerToken">Токен узла (если отличается от текущего, сохранится в .env)</label>
+        <input id="peerToken" class="input" type="password" placeholder="Оставьте пустым при общем JARVIS_MESH_TOKEN">
+      </div>
+      <div class="st-row" style="justify-content:flex-end;">
+        <button id="addPeerBtn" class="btn-mini on" type="button">Добавить устройство</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 4. UNIFIED STARK STYLE DRAWER (REAL-TIME FULL PHONEBOX + PC SYNC) -->
 <div id="styleDrawer" class="drawer compact">
   <div class="drawer-hdr">
-    <div class="drawer-title"><b>ЕДИНЫЙ СТИЛЬ</b> · ВСЕ УСТРОЙСТВА</div>
-    <button class="btn-mini" data-close-drawer type="button">✕ Закрыть</button>
+    <div class="drawer-title"><b>ЕДИНЫЙ СТИЛЬ</b> · СИНХРОНИЗАЦИЯ ВЕЗДЕ</div>
+    <button class="btn-mini" data-close-drawer type="button">Закрыть</button>
   </div>
   <div class="scroll-body" id="stylePanel">
     <div class="st-row">
-      <span class="st-lbl">Стиль</span>
+      <span class="st-lbl">Пресет</span>
       <button class="st-chip" data-preset="mark7">Mark VII</button>
       <button class="st-chip" data-preset="hulkbuster">Hulkbuster</button>
       <button class="st-chip" data-preset="stealth">Stealth</button>
@@ -494,59 +653,14 @@
     </div>
     <div class="st-row">
       <span class="st-lbl">PhoneBox</span>
-      <button class="st-chip" data-pbtheme="terminal">Terminal</button>
       <button class="st-chip" data-pbtheme="depth">Depth</button>
-      <button class="st-chip" data-pbtheme="neumorphism">Neo</button>
+      <button class="st-chip" data-pbtheme="amoled">AMOLED</button>
+      <button class="st-chip" data-pbtheme="midnight">Midnight</button>
       <button class="st-chip" data-pbtheme="slate">Slate</button>
       <button class="st-chip" data-pbtheme="default">Default</button>
     </div>
-    <div style="font-size:9px;color:var(--muted);line-height:1.4;">
-      Выбранный стиль мгновенно применяется в PhoneBox, Desktop HUD, Dynamic Island и на всех подключённых ПК.
-    </div>
-  </div>
-</div>
-
-<!-- 3. MULTI-DEVICE MESH + LOCAL QWEN 4 DRAWER -->
-<div id="devicesDrawer" class="drawer compact">
-  <div class="drawer-hdr">
-    <div class="drawer-title"><b>УСТРОЙСТВА &amp; QWEN 4</b> · STARK MESH</div>
-    <div class="drawer-actions">
-      <button id="refreshNodesBtn" class="btn-mini" type="button">↻ Обновить</button>
-      <button class="btn-mini" data-close-drawer type="button">✕ Закрыть</button>
-    </div>
-  </div>
-  <div class="scroll-body">
-    <div class="section-box">
-      <div class="drawer-title"><b>ЦЕЛЕВОЕ УСТРОЙСТВО</b> (куда отправлять команды)</div>
-      <div id="nodesList" style="display:flex;flex-direction:column;gap:5px;"></div>
-    </div>
-
-    <div class="section-box">
-      <div class="drawer-title"><b>ЛОКАЛЬНЫЙ QWEN 4 API</b> (авто-резерв Gemini/Groq)</div>
-      <div class="form-grid">
-        <input id="qwenUrl" class="input" type="text" placeholder="http://192.168.1.50:11434/v1">
-        <input id="qwenModel" class="input" type="text" placeholder="qwen4">
-      </div>
-      <div class="st-row" style="justify-content:space-between;">
-        <button id="qwenToggleBtn" class="btn-mini" type="button">Qwen 4: Выкл</button>
-        <div style="display:flex;gap:6px;">
-          <button id="qwenTestBtn" class="btn-mini" type="button">Тест</button>
-          <button id="qwenSaveBtn" class="btn-mini on" type="button">Сохранить</button>
-        </div>
-      </div>
-      <div id="qwenStatusMsg" style="font-size:9px;color:var(--muted);"></div>
-    </div>
-
-    <div class="section-box">
-      <div class="drawer-title"><b>ПОДКЛЮЧИТЬ УЗЕЛ OMARCHY PC</b></div>
-      <div class="form-grid">
-        <input id="peerName" class="input" type="text" placeholder="Основной ПК">
-        <input id="peerUrl" class="input" type="text" placeholder="http://192.168.1.50:8777">
-      </div>
-      <div class="st-row" style="justify-content:space-between;">
-        <input id="peerId" class="input" type="text" placeholder="id (например: pc)" style="max-width:140px;">
-        <button id="addPeerBtn" class="btn-mini on" type="button">+ Добавить узел</button>
-      </div>
+    <div class="field-hint">
+      Выбранный цвет и стиль мгновенно обновляют все экраны PhoneBox, Desktop HUD, Dynamic Island и все подключённые ПК.
     </div>
   </div>
 </div>
@@ -560,6 +674,7 @@
 
   const orbWrap = document.getElementById('orbWrap');
   const reactorTap = document.getElementById('reactorTap');
+  const reactorHint = document.getElementById('reactorHint');
   const statusText = document.getElementById('statusText');
   const lastSubtitle = document.getElementById('lastSubtitle');
   const targetBadge = document.getElementById('targetBadge');
@@ -569,12 +684,14 @@
   const presetBadge = document.getElementById('presetBadge');
   const audioBtn = document.getElementById('audioBtn');
   const chatPlaque = document.getElementById('chatPlaque');
-  const stylePlaque = document.getElementById('stylePlaque');
+  const apiPlaque = document.getElementById('apiPlaque');
   const devicesPlaque = document.getElementById('devicesPlaque');
+  const stylePlaque = document.getElementById('stylePlaque');
   const backdrop = document.getElementById('backdrop');
   const chatDrawer = document.getElementById('chatDrawer');
-  const styleDrawer = document.getElementById('styleDrawer');
+  const apiDrawer = document.getElementById('apiDrawer');
   const devicesDrawer = document.getElementById('devicesDrawer');
+  const styleDrawer = document.getElementById('styleDrawer');
   const stylePanel = document.getElementById('stylePanel');
   const colorPicker = document.getElementById('colorPicker');
   const safetyBar = document.getElementById('safetyBar');
@@ -589,45 +706,56 @@
   const errBox = document.getElementById('errBox');
   const player = document.getElementById('player');
 
+  const providersList = document.getElementById('providersList');
+  const apiStatusMsg = document.getElementById('apiStatusMsg');
+  const autoProviderBtn = document.getElementById('autoProviderBtn');
+  const provId = document.getElementById('provId');
+  const provName = document.getElementById('provName');
+  const provKind = document.getElementById('provKind');
+  const provUrl = document.getElementById('provUrl');
+  const provModel = document.getElementById('provModel');
+  const provKey = document.getElementById('provKey');
+  const provPriority = document.getElementById('provPriority');
+  const provNewBtn = document.getElementById('provNewBtn');
+  const provTestBtn = document.getElementById('provTestBtn');
+  const provSaveBtn = document.getElementById('provSaveBtn');
+
   const nodesList = document.getElementById('nodesList');
   const refreshNodesBtn = document.getElementById('refreshNodesBtn');
-  const qwenUrl = document.getElementById('qwenUrl');
-  const qwenModel = document.getElementById('qwenModel');
-  const qwenToggleBtn = document.getElementById('qwenToggleBtn');
-  const qwenTestBtn = document.getElementById('qwenTestBtn');
-  const qwenSaveBtn = document.getElementById('qwenSaveBtn');
-  const qwenStatusMsg = document.getElementById('qwenStatusMsg');
   const peerIdInput = document.getElementById('peerId');
   const peerNameInput = document.getElementById('peerName');
   const peerUrlInput = document.getElementById('peerUrl');
+  const peerAliasesInput = document.getElementById('peerAliases');
+  const peerTokenInput = document.getElementById('peerToken');
   const addPeerBtn = document.getElementById('addPeerBtn');
 
   const AUDIO_MODES = ['phone', 'pc', 'both', 'off'];
-  const AUDIO_LABELS = { phone: '🔊 Тел.', pc: '🖥 ПК', both: '🔊 Оба', off: '🔇 Тихо' };
+  const AUDIO_LABELS = { phone: 'ЗВУК: ТЕЛ', pc: 'ЗВУК: ПК', both: 'ЗВУК: ОБА', off: 'ЗВУК: ВЫКЛ' };
   const PRESETS = {
-    mark7:      { name: 'MARK VII',    pb_theme: 'terminal',    accent: '#29d3ff', env: 'hex' },
-    hulkbuster: { name: 'HULKBUSTER',  pb_theme: 'terminal',    accent: '#ffb547', env: 'scan' },
-    stealth:    { name: 'STEALTH',     pb_theme: 'slate',       accent: '#34d399', env: 'radar' },
-    violet:     { name: 'ARC VIOLET',  pb_theme: 'depth',       accent: '#b47aff', env: 'dots' },
-    crimson:    { name: 'CRIMSON',     pb_theme: 'neumorphism', accent: '#ff4d5e', env: 'radar' },
-    frost:      { name: 'CRYO ICE',    pb_theme: 'slate',       accent: '#8be9ff', env: 'clean' },
+    mark7:      { name: 'MARK VII',    pb_theme: 'depth',    accent: '#29d3ff', env: 'hex' },
+    hulkbuster: { name: 'HULKBUSTER',  pb_theme: 'amoled',   accent: '#ffb547', env: 'scan' },
+    stealth:    { name: 'STEALTH',     pb_theme: 'slate',    accent: '#34d399', env: 'radar' },
+    violet:     { name: 'ARC VIOLET',  pb_theme: 'depth',    accent: '#b47aff', env: 'dots' },
+    crimson:    { name: 'CRIMSON',     pb_theme: 'amoled',   accent: '#ff4d5e', env: 'radar' },
+    frost:      { name: 'CRYO ICE',    pb_theme: 'midnight', accent: '#8be9ff', env: 'clean' },
   };
 
-  let theme = { preset: 'mark7', pb_theme: 'terminal', accent: '#29d3ff', env: 'hex' };
+  let theme = { preset: 'mark7', pb_theme: 'depth', accent: '#29d3ff', env: 'hex' };
   let audioMode = 'phone';
   let targetDevice = 'local';
   let nodes = [];
-  let qwenEnabled = false;
-  let qwenHydrated = false;
-  let activeDrawer = null; // null | 'chat' | 'style' | 'devices'
+  let providers = [];
+  let activeProviderId = 'auto';
+  let activeDrawer = null;
   let currentConfirmId = null;
   let pollTimer = null;
   let lastRenderSig = '';
   let lastPlayedId = null;
-  let lastAudioId = null;
   let lastSeenMsgId = null;
   let initialized = false;
   let isSpeaking = false;
+  let voiceState = 'idle'; // idle | listening | thinking | speaking | offline
+  let speechRec = null;
 
   const hexToRgb = (hex) => {
     const h = hex.replace('#', '');
@@ -667,12 +795,14 @@
   function setDrawer(name) {
     activeDrawer = (activeDrawer === name) ? null : name;
     chatDrawer.classList.toggle('open', activeDrawer === 'chat');
-    styleDrawer.classList.toggle('open', activeDrawer === 'style');
+    apiDrawer.classList.toggle('open', activeDrawer === 'api');
     devicesDrawer.classList.toggle('open', activeDrawer === 'devices');
+    styleDrawer.classList.toggle('open', activeDrawer === 'style');
     backdrop.classList.toggle('open', activeDrawer !== null);
     chatPlaque.classList.toggle('active', activeDrawer === 'chat');
-    stylePlaque.classList.toggle('active', activeDrawer === 'style');
+    apiPlaque.classList.toggle('active', activeDrawer === 'api');
     devicesPlaque.classList.toggle('active', activeDrawer === 'devices');
+    stylePlaque.classList.toggle('active', activeDrawer === 'style');
     if (activeDrawer === 'chat') {
       chatPlaque.classList.remove('has-unread');
       chat.scrollTop = chat.scrollHeight;
@@ -681,8 +811,9 @@
   }
 
   chatPlaque.addEventListener('click', () => setDrawer('chat'));
-  stylePlaque.addEventListener('click', () => setDrawer('style'));
+  apiPlaque.addEventListener('click', () => setDrawer('api'));
   devicesPlaque.addEventListener('click', () => setDrawer('devices'));
+  stylePlaque.addEventListener('click', () => setDrawer('style'));
   lastSubtitle.addEventListener('click', () => setDrawer('chat'));
   backdrop.addEventListener('click', () => setDrawer(null));
   document.querySelectorAll('[data-close-drawer]').forEach(b => b.addEventListener('click', () => setDrawer(null)));
@@ -713,27 +844,93 @@
     try {
       await api('/api/theme', { method: 'POST', body: JSON.stringify(theme) });
     } catch (e) {
-      setErr('Не удалось синхронизировать стиль: ' + e.message);
+      setErr('Ошибка синхронизации стиля: ' + e.message);
     }
   }
 
-  function updateStatusLabel(busy, tool) {
-    if (isSpeaking) statusText.textContent = 'ГОВОРЮ, СЭР';
-    else if (busy) statusText.textContent = tool ? tool : 'ВЫПОЛНЯЮ...';
-    else statusText.textContent = 'НА СВЯЗИ';
+  function updateOrbVisuals(busy, tool, vState) {
+    voiceState = vState || 'idle';
+    const listening = voiceState === 'listening';
+    const speaking = isSpeaking || voiceState === 'speaking';
+    const thinking = (!listening && !speaking) && (busy || voiceState === 'thinking');
+
+    orbWrap.classList.toggle('orb-listen', listening);
+    orbWrap.classList.toggle('orb-speak', speaking);
+    orbWrap.classList.toggle('orb-busy', thinking);
+
+    if (listening) {
+      statusText.textContent = 'СЛУШАЮ, СЭР';
+      reactorHint.textContent = 'ГОВОРИТЕ · НАЖМИТЕ ДЛЯ СТОП';
+    } else if (speaking) {
+      statusText.textContent = 'ОТВЕЧАЮ';
+      reactorHint.textContent = 'НАЖМИТЕ ДЛЯ СТОП';
+    } else if (thinking) {
+      statusText.textContent = tool ? tool.toUpperCase() : 'ВЫПОЛНЯЮ';
+      reactorHint.textContent = 'НАЖМИТЕ ДЛЯ СТОП';
+    } else {
+      statusText.textContent = 'НА СВЯЗИ';
+      reactorHint.textContent = 'НАЖМИТЕ ДЛЯ ГОЛОСА';
+    }
   }
 
-  player.addEventListener('play', () => { isSpeaking = true; orbWrap.classList.add('orb-speak'); updateStatusLabel(false); });
-  player.addEventListener('ended', () => { isSpeaking = false; orbWrap.classList.remove('orb-speak'); updateStatusLabel(false); });
-  player.addEventListener('error', () => { isSpeaking = false; orbWrap.classList.remove('orb-speak'); updateStatusLabel(false); });
+  player.addEventListener('play', () => { isSpeaking = true; updateOrbVisuals(false, '', voiceState); });
+  player.addEventListener('ended', () => { isSpeaking = false; updateOrbVisuals(false, '', voiceState); });
+  player.addEventListener('error', () => { isSpeaking = false; updateOrbVisuals(false, '', voiceState); });
 
   function playMsgAudio(msgId) {
     player.src = `/api/audio/${encodeURIComponent(msgId)}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
     player.play().catch(() => {});
   }
 
-  reactorTap.addEventListener('click', () => {
-    if (lastAudioId) playMsgAudio(lastAudioId);
+  // ===== TAP SPINNING ARC REACTOR -> START LISTENING (OR STOP IF ACTIVE) =====
+  reactorTap.addEventListener('click', async () => {
+    setErr('');
+    if (isSpeaking || voiceState === 'listening' || voiceState === 'thinking' || voiceState === 'speaking') {
+      try { player.pause(); player.currentTime = 0; } catch (_) {}
+      isSpeaking = false;
+      if (speechRec) { try { speechRec.stop(); } catch (_) {} speechRec = null; }
+      try { await api('/api/stop', { method: 'POST', body: '{}' }); } catch (_) {}
+      updateOrbVisuals(false, '', 'idle');
+      poll();
+      return;
+    }
+
+    // 1. Trigger local Jarvis voice daemon listening immediately (PTT via IPC)
+    try {
+      const r = await api('/api/listen', { method: 'POST', body: '{}' });
+      if (r && r.ok) {
+        updateOrbVisuals(false, '', 'listening');
+        lastSubtitle.textContent = 'Слушаю вас, сэр...';
+        lastSubtitle.classList.add('live');
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(poll, 320);
+        return;
+      }
+    } catch (e) {
+      // Fall back to browser Web Speech API if available
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SR) {
+        try {
+          speechRec = new SR();
+          speechRec.lang = 'ru-RU';
+          speechRec.interimResults = false;
+          speechRec.maxAlternatives = 1;
+          updateOrbVisuals(false, '', 'listening');
+          lastSubtitle.textContent = 'Слушаю вас, сэр...';
+          speechRec.onresult = (ev) => {
+            const txt = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
+            speechRec = null;
+            updateOrbVisuals(false, '', 'idle');
+            if (txt.trim()) sendCommand(txt.trim());
+          };
+          speechRec.onerror = () => { speechRec = null; updateOrbVisuals(false, '', 'idle'); };
+          speechRec.onend = () => { speechRec = null; if (voiceState === 'listening') updateOrbVisuals(false, '', 'idle'); };
+          speechRec.start();
+          return;
+        } catch (_) {}
+      }
+      setErr('Не удалось включить прослушивание: ' + e.message);
+    }
   });
 
   async function api(path, opts = {}) {
@@ -755,12 +952,94 @@
   }
 
   function updateAudioButton() {
-    audioBtn.textContent = AUDIO_LABELS[audioMode] || '🔊 Тел.';
+    audioBtn.textContent = AUDIO_LABELS[audioMode] || 'ЗВУК: ТЕЛ';
   }
 
-  function updateQwenToggleUi() {
-    qwenToggleBtn.textContent = qwenEnabled ? 'Qwen 4: Вкл' : 'Qwen 4: Выкл';
-    qwenToggleBtn.classList.toggle('on', qwenEnabled);
+  function fillProviderForm(p) {
+    provId.value = p ? p.id : '';
+    provName.value = p ? p.name : '';
+    provKind.value = p ? p.kind : 'openai_compatible';
+    provUrl.value = p ? (p.base_url || '') : '';
+    provModel.value = p ? (p.model || '') : '';
+    provKey.value = '';
+    provPriority.value = p ? String(p.priority || 10) : '1';
+  }
+
+  function renderProviders() {
+    providersList.textContent = '';
+    autoProviderBtn.classList.toggle('on', activeProviderId === 'auto');
+    providers.forEach(p => {
+      const card = document.createElement('div');
+      card.className = 'item-card' + (p.is_active_selected ? ' selected' : '');
+      const info = document.createElement('div');
+      info.className = 'item-info';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'item-name';
+      nameEl.textContent = p.name;
+      const tag = document.createElement('span');
+      tag.className = 'badge-tag';
+      tag.textContent = p.is_active_selected ? 'ГЛАВНАЯ' : (p.enabled ? `P${p.priority}` : 'ВЫКЛ');
+      nameEl.appendChild(tag);
+
+      const sub = document.createElement('div');
+      sub.className = 'item-sub';
+      const parts = [p.kind, p.model || '—'];
+      if (p.base_url) parts.push(p.base_url);
+      if (p.has_api_key) parts.push('ключ задан');
+      if (p.cooldown) parts.push('недоступна (резерв)');
+      sub.textContent = parts.join(' · ');
+
+      info.appendChild(nameEl);
+      info.appendChild(sub);
+      card.appendChild(info);
+
+      const btns = document.createElement('div');
+      btns.className = 'item-btns';
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn-mini';
+      editBtn.textContent = 'Изм.';
+      editBtn.onclick = () => fillProviderForm(p);
+      btns.appendChild(editBtn);
+
+      const actBtn = document.createElement('button');
+      actBtn.type = 'button';
+      actBtn.className = 'btn-mini' + (p.is_active_selected ? ' on' : '');
+      actBtn.textContent = 'Выбрать';
+      actBtn.onclick = async () => {
+        await api('/api/providers', { method: 'POST', body: JSON.stringify({ action: 'activate', id: p.id }) });
+        apiStatusMsg.textContent = 'Основная нейросеть: ' + p.name;
+        poll();
+      };
+      btns.appendChild(actBtn);
+
+      const togBtn = document.createElement('button');
+      togBtn.type = 'button';
+      togBtn.className = 'btn-mini' + (p.enabled ? ' on' : '');
+      togBtn.textContent = p.enabled ? 'Вкл' : 'Выкл';
+      togBtn.onclick = async () => {
+        await api('/api/providers', { method: 'POST', body: JSON.stringify({ action: 'toggle', id: p.id, enabled: !p.enabled }) });
+        poll();
+      };
+      btns.appendChild(togBtn);
+
+      if (!p.builtin) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-mini danger';
+        delBtn.textContent = 'Удал.';
+        delBtn.onclick = async () => {
+          await api('/api/providers', { method: 'POST', body: JSON.stringify({ action: 'remove', id: p.id }) });
+          poll();
+        };
+        btns.appendChild(delBtn);
+      }
+
+      card.appendChild(btns);
+      providersList.appendChild(card);
+    });
   }
 
   function renderNodes() {
@@ -778,18 +1057,25 @@
     nodes.forEach(n => {
       const isSelected = (n.is_local && (targetDevice === 'local' || targetDevice === n.id)) || (!n.is_local && targetDevice === n.id);
       const card = document.createElement('div');
-      card.className = 'node-card' + (isSelected ? ' selected' : '');
+      card.className = 'item-card' + (isSelected ? ' selected' : '');
+      card.style.cursor = 'pointer';
       const tel = n.telemetry || {};
       const metrics = (tel.cpu_pct != null && tel.ram_total_gb) ? `CPU ${Math.round(tel.cpu_pct)}% · RAM ${tel.ram_used_gb}/${Math.round(tel.ram_total_gb)}ГБ` : (n.error || '');
       const badge = (n.llm && n.llm.badge) ? ` · ${n.llm.badge}` : '';
+
       const info = document.createElement('div');
-      info.className = 'node-info';
+      info.className = 'item-info';
       const title = document.createElement('div');
-      title.className = 'node-name';
-      title.textContent = (n.online ? '● ' : '○ ') + n.name + (n.is_local ? ' (текущее)' : '');
+      title.className = 'item-name';
+      title.textContent = n.name + (n.is_local ? ' (текущее)' : '');
+      const tag = document.createElement('span');
+      tag.className = 'badge-tag';
+      tag.textContent = n.online ? 'ОНЛАЙН' : 'ОФЛАЙН';
+      title.appendChild(tag);
+
       const sub = document.createElement('div');
-      sub.className = 'node-sub';
-      sub.textContent = (n.online ? 'ОНЛАЙН' : 'НЕ В СЕТИ') + (metrics ? ' · ' + metrics : '') + badge;
+      sub.className = 'item-sub';
+      sub.textContent = (metrics || (n.url || '')) + badge;
       info.appendChild(title);
       info.appendChild(sub);
       card.appendChild(info);
@@ -797,8 +1083,8 @@
       if (!n.is_local) {
         const del = document.createElement('button');
         del.type = 'button';
-        del.className = 'btn-mini';
-        del.textContent = '✕';
+        del.className = 'btn-mini danger';
+        del.textContent = 'Удал.';
         del.onclick = async (e) => {
           e.stopPropagation();
           await api('/api/mesh/peers', { method: 'POST', body: JSON.stringify({ action: 'remove', id: n.id }) });
@@ -818,8 +1104,9 @@
 
     if (nodes.length > 1) {
       const allCard = document.createElement('div');
-      allCard.className = 'node-card' + (targetDevice === 'all' ? ' selected' : '');
-      allCard.innerHTML = '<div class="node-info"><div class="node-name">◎ Все подключённые устройства</div><div class="node-sub">Отправлять команду сразу на все узлы</div></div>';
+      allCard.className = 'item-card' + (targetDevice === 'all' ? ' selected' : '');
+      allCard.style.cursor = 'pointer';
+      allCard.innerHTML = '<div class="item-info"><div class="item-name">ВСЕ УСТРОЙСТВА</div><div class="item-sub">Выполнять команду одновременно на всех подключённых узлах</div></div>';
       allCard.onclick = async () => {
         await api('/api/target', { method: 'POST', body: JSON.stringify({ target: 'all' }) });
         targetDevice = 'all';
@@ -845,22 +1132,15 @@
     if (state.llm) {
       llmBadge.textContent = (state.llm.badge || 'CLOUD').toUpperCase();
       llmDot.classList.toggle('local', state.llm.mode === 'local');
-      if (!qwenHydrated) {
-        qwenHydrated = true;
-        qwenEnabled = !!state.llm.local_enabled;
-        qwenUrl.value = state.llm.local_base_url || '';
-        qwenModel.value = state.llm.local_model || 'qwen4';
-        updateQwenToggleUi();
-      }
-      if (state.llm.local_last_error && state.llm.local_enabled) {
-        qwenStatusMsg.textContent = `Резерв: ${state.llm.cloud_provider} (локальный Qwen недоступен)`;
-      } else if (state.llm.mode === 'local') {
-        qwenStatusMsg.textContent = `Активен локальный ${state.llm.local_model}`;
+      activeProviderId = state.llm.active_provider_id || 'auto';
+      if (Array.isArray(state.llm.providers)) {
+        providers = state.llm.providers;
+        renderProviders();
       }
     }
 
-    orbWrap.classList.toggle('orb-busy', !!state.busy);
-    updateStatusLabel(!!state.busy, state.current_tool);
+    const v = state.voice || {};
+    updateOrbVisuals(!!state.busy, state.current_tool, v.state || 'idle');
 
     const pending = state.pending || [];
     if (pending.length) {
@@ -875,13 +1155,15 @@
 
     const msgs = state.messages || [];
     const lastJarvis = [...msgs].reverse().find(m => m.role === 'jarvis' && m.text);
-    if (lastJarvis) {
+    if (v.state === 'listening') {
+      lastSubtitle.textContent = v.status || 'Слушаю вас, сэр...';
+      lastSubtitle.classList.add('live');
+    } else if (lastJarvis) {
       lastSubtitle.textContent = lastJarvis.text;
       lastSubtitle.classList.add('live');
     }
-    const lastAudio = [...msgs].reverse().find(m => m.role === 'jarvis' && m.status === 'done' && m.has_audio);
-    if (lastAudio) lastAudioId = lastAudio.id;
 
+    const lastAudio = [...msgs].reverse().find(m => m.role === 'jarvis' && m.status === 'done' && m.has_audio);
     const latestId = msgs.length ? msgs[msgs.length - 1].id : null;
     if (!initialized) {
       initialized = true;
@@ -906,7 +1188,7 @@
       if (!msgs.length) {
         const empty = document.createElement('div');
         empty.className = 'empty';
-        empty.textContent = 'Нажми микрофон или введи команду. Джарвис ответит голосом, сэр.';
+        empty.textContent = 'Нажмите на реактор для голоса или введите команду ниже, сэр.';
         chat.appendChild(empty);
       } else {
         msgs.forEach(m => {
@@ -918,9 +1200,9 @@
             const t = document.createElement('span');
             t.className = 'msg-meta';
             if (m.role === 'user') {
-              t.textContent = m.node ? `▸ ${m.node}` : 'ВЫ';
+              t.textContent = m.node ? m.node : 'ВЫ';
             } else {
-              const tools = (m.tools && m.tools.length) ? ('⚙ ' + m.tools.join(' → ')) : 'J.A.R.V.I.S.';
+              const tools = (m.tools && m.tools.length) ? m.tools.join(' / ') : 'J.A.R.V.I.S.';
               t.textContent = m.node ? `${tools} · ${m.node}` : tools;
             }
             head.appendChild(t);
@@ -928,7 +1210,7 @@
               const pbtn = document.createElement('button');
               pbtn.type = 'button';
               pbtn.className = 'play-btn';
-              pbtn.textContent = '▶ ГОЛОС';
+              pbtn.textContent = 'ГОЛОС';
               pbtn.onclick = () => playMsgAudio(m.id);
               head.appendChild(pbtn);
             }
@@ -944,7 +1226,8 @@
     }
 
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(poll, (state.busy || pending.length) ? 450 : 1200);
+    const fast = state.busy || pending.length || (v.state && v.state !== 'idle' && v.state !== 'offline');
+    pollTimer = setTimeout(poll, fast ? 380 : 1200);
   }
 
   async function poll() {
@@ -975,6 +1258,7 @@
     }
   }
 
+  // Style events
   stylePanel.addEventListener('click', e => {
     const p = e.target.closest('[data-preset]');
     if (p) {
@@ -991,44 +1275,62 @@
   });
   colorPicker.addEventListener('input', () => saveTheme({ preset: 'custom', accent: colorPicker.value }));
 
-  qwenToggleBtn.addEventListener('click', () => {
-    qwenEnabled = !qwenEnabled;
-    updateQwenToggleUi();
+  // AI Providers events
+  autoProviderBtn.addEventListener('click', async () => {
+    await api('/api/providers', { method: 'POST', body: JSON.stringify({ action: 'activate', id: 'auto' }) });
+    apiStatusMsg.textContent = 'Включён авто-выбор по приоритету (с резервом).';
+    poll();
   });
-  qwenSaveBtn.addEventListener('click', async () => {
+  provNewBtn.addEventListener('click', () => fillProviderForm(null));
+  provTestBtn.addEventListener('click', async () => {
+    apiStatusMsg.textContent = 'Проверка соединения...';
     try {
-      const r = await api('/api/llm/config', {
+      const r = await api('/api/providers/test', {
         method: 'POST',
         body: JSON.stringify({
-          enabled: qwenEnabled,
-          base_url: qwenUrl.value.trim(),
-          model: qwenModel.value.trim() || 'qwen4',
-          fallback_to_cloud: true,
+          id: provId.value.trim(),
+          kind: provKind.value,
+          base_url: provUrl.value.trim(),
+          api_key: provKey.value.trim(),
         }),
       });
-      qwenStatusMsg.textContent = 'Сохранено. Активный движок: ' + (r.llm && r.llm.badge || '');
+      apiStatusMsg.textContent = r.ok
+        ? `OK: ${r.detail} (${r.latency_ms} мс)${r.models && r.models.length ? ' · модели: ' + r.models.slice(0, 4).join(', ') : ''}`
+        : `Недоступен: ${r.detail}`;
+    } catch (e) {
+      apiStatusMsg.textContent = 'Ошибка теста: ' + e.message;
+    }
+  });
+  provSaveBtn.addEventListener('click', async () => {
+    const name = provName.value.trim();
+    if (!name) { apiStatusMsg.textContent = 'Укажите название нейросети.'; return; }
+    try {
+      const r = await api('/api/providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'upsert',
+          id: provId.value.trim(),
+          name,
+          kind: provKind.value,
+          base_url: provUrl.value.trim(),
+          model: provModel.value.trim(),
+          api_key: provKey.value.trim(),
+          priority: Number(provPriority.value || 10),
+          enabled: true,
+        }),
+      });
+      provKey.value = '';
+      apiStatusMsg.textContent = `Сохранено: ${r.provider.name}. Активный движок: ${r.llm.badge}`;
       poll();
     } catch (e) {
-      qwenStatusMsg.textContent = 'Ошибка: ' + e.message;
+      apiStatusMsg.textContent = 'Ошибка сохранения: ' + e.message;
     }
   });
-  qwenTestBtn.addEventListener('click', async () => {
-    qwenStatusMsg.textContent = 'Проверка соединения...';
-    try {
-      const r = await api('/api/llm/test', {
-        method: 'POST',
-        body: JSON.stringify({ base_url: qwenUrl.value.trim() }),
-      });
-      qwenStatusMsg.textContent = r.ok
-        ? `✓ ${r.detail} (${r.latency_ms} мс)`
-        : `✕ Недоступен (${r.detail}) — работает резерв Gemini/Groq`;
-    } catch (e) {
-      qwenStatusMsg.textContent = '✕ ' + e.message;
-    }
-  });
+
+  // Mesh Devices events
   addPeerBtn.addEventListener('click', async () => {
     const url = peerUrlInput.value.trim();
-    if (!url) { setErr('Укажите URL узла ПК (например http://192.168.1.50:8777)'); return; }
+    if (!url) { setErr('Укажите адрес узла (например http://192.168.1.50:8777)'); return; }
     try {
       const r = await api('/api/mesh/peers', {
         method: 'POST',
@@ -1037,10 +1339,13 @@
           id: peerIdInput.value.trim() || 'pc',
           name: peerNameInput.value.trim() || 'Основной ПК',
           url,
+          aliases: peerAliasesInput.value.trim(),
+          token: peerTokenInput.value.trim(),
         }),
       });
       nodes = r.nodes || nodes;
       peerUrlInput.value = '';
+      peerTokenInput.value = '';
       renderNodes();
     } catch (e) { setErr(e.message); }
   });
@@ -1077,7 +1382,6 @@
   clearBtn.addEventListener('click', async () => {
     await api('/api/clear', { method: 'POST', body: '{}' });
     lastPlayedId = null;
-    lastAudioId = null;
     poll();
   });
 
