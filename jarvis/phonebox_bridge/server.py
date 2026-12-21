@@ -494,15 +494,12 @@ class JarvisPhoneBoxBridge:
         if not self._is_authorized(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
         self._sync_theme_files()
-        await self._sync_external_messages()
         llm_status = self.core.llm.get_status()
         nodes = await self.core.mesh.list_nodes(llm_status=llm_status, theme=self.theme)
-        voice = _read_local_voice_state()
         return web.json_response(
             {
-                "busy": self.busy or voice.get("state") in ("thinking", "speaking"),
+                "busy": self.busy,
                 "current_tool": self.current_tool,
-                "voice": voice,
                 "audio_mode": self.audio_mode,
                 "target_device": self.target_device,
                 "theme": self.theme,

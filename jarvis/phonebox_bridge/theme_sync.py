@@ -299,15 +299,32 @@ def push_theme_to_phonebox(theme: dict[str, str]) -> bool:
                 if w.get("id") == "stark-home" and w.get("type") == "html":
                     w.setdefault("options", {})["html"] = new_html
         elif pid == "jarvis":
-            # Remove the separate left mic widget and expand Jarvis HUD panel to full 12x6 screen
+            # Keep PhoneBox's native Android mic widget (ha-voice) compact on the left so the phone listens
+            # independently through its own microphone and plays answers directly on the phone.
             widgets = page.get("widgets", [])
             panel = next((w for w in widgets if w.get("id") == "jarvis-panel" or w.get("type") == "html"), None)
+            mic = next((w for w in widgets if w.get("id") == "jarvis-mic" or w.get("type") == "ha-voice"), None)
+            if mic is None:
+                mic = {
+                    "id": "jarvis-mic",
+                    "type": "ha-voice",
+                    "x": 0,
+                    "y": 0,
+                    "w": 2,
+                    "h": 6,
+                    "options": {
+                        "title": "Голос",
+                        "control": True,
+                        "language": "ru-RU",
+                        "offline": False,
+                        "tts": False,
+                    },
+                }
+            else:
+                mic["x"], mic["y"], mic["w"], mic["h"] = 0, 0, 2, 6
             if panel is not None:
-                panel["x"] = 0
-                panel["y"] = 0
-                panel["w"] = 12
-                panel["h"] = 6
-                page["widgets"] = [panel]
+                panel["x"], panel["y"], panel["w"], panel["h"] = 2, 0, 10, 6
+                page["widgets"] = [mic, panel]
 
     req = urllib.request.Request(
         PHONEBOX_SETTINGS_URL,

@@ -394,7 +394,7 @@
 
   <!-- Full-Focus Tap-To-Listen Arc Reactor Stage -->
   <div class="stage" id="orbWrap">
-    <div class="reactor-wrap" id="reactorTap" title="Нажмите на ядро, чтобы Джарвис начал слушать">
+    <div class="reactor-wrap" id="reactorTap" title="Нажмите, чтобы повторить последний голосовой ответ">
       <div class="sonar s1"></div>
       <div class="sonar s2"></div>
       <svg class="reactor-svg glow" viewBox="0 0 200 200">
@@ -422,7 +422,7 @@
         <polygon points="100,72 124,114 76,114" fill="none" stroke="var(--ice)" stroke-width="2.2"/>
         <circle class="core-pulse" cx="100" cy="100" r="35" fill="url(#core2)"/>
       </svg>
-      <div class="reactor-hint" id="reactorHint">НАЖМИТЕ ДЛЯ ГОЛОСА</div>
+      <div class="reactor-hint" id="reactorHint">ПОВТОРИТЬ ОТВЕТ</div>
     </div>
 
     <div class="wave">
@@ -437,7 +437,7 @@
     </div>
 
     <div class="subtitle" id="lastSubtitle">
-      Нажмите на ядро реактора для голосовой команды или откройте плашку ЧАТ.
+      Нажмите микрофон слева или откройте плашку ЧАТ. Джарвис ответит голосом, сэр.
     </div>
   </div>
 
@@ -751,11 +751,10 @@
   let pollTimer = null;
   let lastRenderSig = '';
   let lastPlayedId = null;
+  let lastAudioId = null;
   let lastSeenMsgId = null;
   let initialized = false;
   let isSpeaking = false;
-  let voiceState = 'idle'; // idle | listening | thinking | speaking | offline
-  let speechRec = null;
 
   const hexToRgb = (hex) => {
     const h = hex.replace('#', '');
@@ -848,89 +847,41 @@
     }
   }
 
-  function updateOrbVisuals(busy, tool, vState) {
-    voiceState = vState || 'idle';
-    const listening = voiceState === 'listening';
-    const speaking = isSpeaking || voiceState === 'speaking';
-    const thinking = (!listening && !speaking) && (busy || voiceState === 'thinking');
+  function updateOrbVisuals(busy, tool) {
+    orbWrap.classList.remove('orb-listen');
+    orbWrap.classList.toggle('orb-speak', isSpeaking);
+    orbWrap.classList.toggle('orb-busy', !isSpeaking && !!busy);
 
-    orbWrap.classList.toggle('orb-listen', listening);
-    orbWrap.classList.toggle('orb-speak', speaking);
-    orbWrap.classList.toggle('orb-busy', thinking);
-
-    if (listening) {
-      statusText.textContent = 'СЛУШАЮ, СЭР';
-      reactorHint.textContent = 'ГОВОРИТЕ · НАЖМИТЕ ДЛЯ СТОП';
-    } else if (speaking) {
-      statusText.textContent = 'ОТВЕЧАЮ';
+    if (isSpeaking) {
+      statusText.textContent = 'ГОВОРЮ, СЭР';
       reactorHint.textContent = 'НАЖМИТЕ ДЛЯ СТОП';
-    } else if (thinking) {
+    } else if (busy) {
       statusText.textContent = tool ? tool.toUpperCase() : 'ВЫПОЛНЯЮ';
-      reactorHint.textContent = 'НАЖМИТЕ ДЛЯ СТОП';
+      reactorHint.textContent = 'ОБРАБОТКА';
     } else {
       statusText.textContent = 'НА СВЯЗИ';
-      reactorHint.textContent = 'НАЖМИТЕ ДЛЯ ГОЛОСА';
+      reactorHint.textContent = lastAudioId ? 'ПОВТОРИТЬ ОТВЕТ' : 'ГОТОВ';
     }
   }
 
-  player.addEventListener('play', () => { isSpeaking = true; updateOrbVisuals(false, '', voiceState); });
-  player.addEventListener('ended', () => { isSpeaking = false; updateOrbVisuals(false, '', voiceState); });
-  player.addEventListener('error', () => { isSpeaking = false; updateOrbVisuals(false, '', voiceState); });
+  player.addEventListener('play', () => { isSpeaking = true; updateOrbVisuals(false, ''); });
+  player.addEventListener('ended', () => { isSpeaking = false; updateOrbVisuals(false, ''); });
+  player.addEventListener('error', () => { isSpeaking = false; updateOrbVisuals(false, ''); });
 
   function playMsgAudio(msgId) {
     player.src = `/api/audio/${encodeURIComponent(msgId)}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
     player.play().catch(() => {});
   }
 
-  // ===== TAP SPINNING ARC REACTOR -> START LISTENING (OR STOP IF ACTIVE) =====
-  reactorTap.addEventListener('click', async () => {
-    setErr('');
-    if (isSpeaking || voiceState === 'listening' || voiceState === 'thinking' || voiceState === 'speaking') {
+  // Tap spinning Arc Reactor: stop speaking or replay last phone voice answer (completely independent from laptop mic)
+  reactorTap.addEventListener('click', () => {
+    if (isSpeaking) {
       try { player.pause(); player.currentTime = 0; } catch (_) {}
       isSpeaking = false;
-      if (speechRec) { try { speechRec.stop(); } catch (_) {} speechRec = null; }
-      try { await api('/api/stop', { method: 'POST', body: '{}' }); } catch (_) {}
-      updateOrbVisuals(false, '', 'idle');
-      poll();
+      updateOrbVisuals(false, '');
       return;
     }
-
-    // 1. Trigger local Jarvis voice daemon listening immediately (PTT via IPC)
-    try {
-      const r = await api('/api/listen', { method: 'POST', body: '{}' });
-      if (r && r.ok) {
-        updateOrbVisuals(false, '', 'listening');
-        lastSubtitle.textContent = 'Слушаю вас, сэр...';
-        lastSubtitle.classList.add('live');
-        clearTimeout(pollTimer);
-        pollTimer = setTimeout(poll, 320);
-        return;
-      }
-    } catch (e) {
-      // Fall back to browser Web Speech API if available
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (SR) {
-        try {
-          speechRec = new SR();
-          speechRec.lang = 'ru-RU';
-          speechRec.interimResults = false;
-          speechRec.maxAlternatives = 1;
-          updateOrbVisuals(false, '', 'listening');
-          lastSubtitle.textContent = 'Слушаю вас, сэр...';
-          speechRec.onresult = (ev) => {
-            const txt = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
-            speechRec = null;
-            updateOrbVisuals(false, '', 'idle');
-            if (txt.trim()) sendCommand(txt.trim());
-          };
-          speechRec.onerror = () => { speechRec = null; updateOrbVisuals(false, '', 'idle'); };
-          speechRec.onend = () => { speechRec = null; if (voiceState === 'listening') updateOrbVisuals(false, '', 'idle'); };
-          speechRec.start();
-          return;
-        } catch (_) {}
-      }
-      setErr('Не удалось включить прослушивание: ' + e.message);
-    }
+    if (lastAudioId) playMsgAudio(lastAudioId);
   });
 
   async function api(path, opts = {}) {
@@ -1139,8 +1090,16 @@
       }
     }
 
-    const v = state.voice || {};
-    updateOrbVisuals(!!state.busy, state.current_tool, v.state || 'idle');
+    const msgs = state.messages || [];
+    const lastJarvis = [...msgs].reverse().find(m => m.role === 'jarvis' && m.text);
+    if (lastJarvis) {
+      lastSubtitle.textContent = lastJarvis.text;
+      lastSubtitle.classList.add('live');
+    }
+
+    const lastAudio = [...msgs].reverse().find(m => m.role === 'jarvis' && m.status === 'done' && m.has_audio);
+    if (lastAudio) lastAudioId = lastAudio.id;
+    updateOrbVisuals(!!state.busy, state.current_tool);
 
     const pending = state.pending || [];
     if (pending.length) {
@@ -1153,17 +1112,6 @@
       safetyBar.classList.remove('show');
     }
 
-    const msgs = state.messages || [];
-    const lastJarvis = [...msgs].reverse().find(m => m.role === 'jarvis' && m.text);
-    if (v.state === 'listening') {
-      lastSubtitle.textContent = v.status || 'Слушаю вас, сэр...';
-      lastSubtitle.classList.add('live');
-    } else if (lastJarvis) {
-      lastSubtitle.textContent = lastJarvis.text;
-      lastSubtitle.classList.add('live');
-    }
-
-    const lastAudio = [...msgs].reverse().find(m => m.role === 'jarvis' && m.status === 'done' && m.has_audio);
     const latestId = msgs.length ? msgs[msgs.length - 1].id : null;
     if (!initialized) {
       initialized = true;
@@ -1226,8 +1174,7 @@
     }
 
     clearTimeout(pollTimer);
-    const fast = state.busy || pending.length || (v.state && v.state !== 'idle' && v.state !== 'offline');
-    pollTimer = setTimeout(poll, fast ? 380 : 1200);
+    pollTimer = setTimeout(poll, (state.busy || pending.length) ? 450 : 1200);
   }
 
   async function poll() {
@@ -1382,6 +1329,7 @@
   clearBtn.addEventListener('click', async () => {
     await api('/api/clear', { method: 'POST', body: '{}' });
     lastPlayedId = null;
+    lastAudioId = null;
     poll();
   });
 
