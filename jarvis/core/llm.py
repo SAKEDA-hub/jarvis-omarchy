@@ -166,7 +166,9 @@ class LLMClient:
                     yield ev
                 return
             except Exception as exc:
-                # Fallback Pro -> Flash, or Gemini -> Groq if Gemini fails
+                # Fallback Pro -> Flash, retry transient 503/429 overload once, or Gemini -> Groq
+                err_low = str(exc).lower()
+                is_transient = any(tok in err_low for tok in ("503", "unavailable", "overloaded", "high demand", "429", "rate"))
                 if tier == "T2_SMART" and model != self.settings.llm.gemini_fast_model:
                     log.warning("Gemini Pro failed (%s); retrying with Gemini Flash.", exc)
                     try:
@@ -176,6 +178,21 @@ class LLMClient:
                             messages=messages,
                             tools=tools,
                             disable_thinking=False,
+                        ):
+                            yield ev
+                        return
+                    except Exception as exc2:
+                        exc = exc2
+                elif is_transient:
+                    log.warning("Gemini transient error (%s); retrying once after brief backoff.", exc)
+                    await asyncio.sleep(0.35)
+                    try:
+                        async for ev in self._stream_gemini(
+                            model=model,
+                            system_prompt=system_prompt,
+                            messages=messages,
+                            tools=tools,
+                            disable_thinking=(tier == "T1_FAST"),
                         ):
                             yield ev
                         return

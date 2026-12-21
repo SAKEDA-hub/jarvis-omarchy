@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>J.A.R.V.I.S. — Stark HUD</title>
+<style>
+  :root {
+    --bg: #02070d;
+    --bg-rgb: 2, 7, 13;
+    --accent: #29d3ff;
+    --accent-rgb: 41, 211, 255;
+    --ice: #dff9ff;
+    --text: #dff9ff;
+    --muted: #6fa7bd;
+    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background:
+      radial-gradient(ellipse at 28% 48%, rgba(var(--accent-rgb), .18), transparent 62%),
+      var(--bg);
+    color: var(--text); font-family: var(--mono); overflow: hidden;
+  }
+
+  /* ===== Dynamic Environments ===== */
+  .env-layer { position: fixed; inset: 0; pointer-events: none; z-index: 0; transition: opacity .35s; }
+  body[data-env="hex"] .env-layer {
+    opacity: .24;
+    background-image:
+      linear-gradient(30deg, rgba(var(--accent-rgb),.26) 12%, transparent 12.5%, transparent 87%, rgba(var(--accent-rgb),.26) 87.5%),
+      linear-gradient(150deg, rgba(var(--accent-rgb),.26) 12%, transparent 12.5%, transparent 87%, rgba(var(--accent-rgb),.26) 87.5%),
+      linear-gradient(30deg, rgba(var(--accent-rgb),.26) 12%, transparent 12.5%, transparent 87%, rgba(var(--accent-rgb),.26) 87.5%),
+      linear-gradient(150deg, rgba(var(--accent-rgb),.26) 12%, transparent 12.5%, transparent 87%, rgba(var(--accent-rgb),.26) 87.5%);
+    background-size: 40px 70px;
+    background-position: 0 0, 0 0, 20px 35px, 20px 35px;
+    mask-image: radial-gradient(ellipse at center, #000 35%, transparent 88%);
+  }
+  body[data-env="scan"] .env-layer {
+    opacity: 1;
+    background: repeating-linear-gradient(0deg, rgba(var(--accent-rgb),.075) 0 1px, transparent 1px 4px);
+  }
+  body[data-env="dots"] .env-layer {
+    opacity: .42;
+    background-image: radial-gradient(rgba(var(--accent-rgb),.55) 1.2px, transparent 1.2px);
+    background-size: 20px 20px;
+    mask-image: radial-gradient(ellipse at center, #000 35%, transparent 90%);
+  }
+  body[data-env="radar"] .env-layer {
+    opacity: .38;
+    background:
+      repeating-radial-gradient(circle at 22% 50%, transparent 0 46px, rgba(var(--accent-rgb),.28) 47px 48px),
+      conic-gradient(from 0deg at 22% 50%, rgba(var(--accent-rgb),.22) 0deg, transparent 58deg, transparent 360deg);
+    animation: radarSweep 7s linear infinite;
+  }
+  body[data-env="clean"] .env-layer { opacity: 0; }
+  @keyframes radarSweep { to { filter: hue-rotate(0deg); } }
+
+  .app {
+    position: relative; z-index: 1;
+    display: grid; grid-template-columns: minmax(168px, 0.76fr) minmax(0, 1.44fr);
+    gap: 8px; width: 100%; height: 100%; padding: 8px;
+  }
+  @media (max-width: 520px) {
+    .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    .reactor-col { flex-direction: row; padding: 8px 10px; gap: 10px; }
+    .reactor-wrap { width: 80px; height: 80px; }
+  }
+  .p {
+    position: relative; min-width: 0; min-height: 0;
+    background: linear-gradient(180deg, rgba(var(--accent-rgb),.10), rgba(var(--bg-rgb),.64));
+    border: 1px solid rgba(var(--accent-rgb),.32);
+    clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+  }
+  .p::before, .p::after {
+    content: ""; position: absolute; width: 13px; height: 13px; border: 2px solid var(--accent);
+    filter: drop-shadow(0 0 5px var(--accent)); pointer-events: none;
+  }
+  .p::before { top: 0; left: 0; border-right: 0; border-bottom: 0; }
+  .p::after { bottom: 0; right: 0; border-left: 0; border-top: 0; }
+
+  /* ===== Left: Alive Pulsing Reactor ===== */
+  .reactor-col {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 7px; padding: 10px 8px;
+  }
+  .reactor-wrap {
+    position: relative; width: min(172px, 88%); aspect-ratio: 1 / 1;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .reactor-wrap .sonar {
+    position: absolute; inset: 8%; border-radius: 50%;
+    border: 2px solid var(--accent); opacity: 0; pointer-events: none;
+  }
+  .glow { filter: drop-shadow(0 0 7px rgba(var(--accent-rgb),.75)); transition: filter .25s; }
+  .reactor-svg { width: 100%; height: 100%; position: relative; z-index: 2; transition: transform .25s; }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes spinr { to { transform: rotate(-360deg); } }
+  @keyframes breathe { 0%,100% { transform: scale(1); opacity: .78; } 50% { transform: scale(1.06); opacity: 1; } }
+  @keyframes speakPulse {
+    0%, 100% { transform: scale(1); filter: drop-shadow(0 0 9px rgba(var(--accent-rgb),.85)); }
+    50% { transform: scale(1.10); filter: drop-shadow(0 0 24px rgba(var(--accent-rgb),1)); }
+  }
+  @keyframes busyPulse {
+    0%, 100% { transform: scale(1); filter: drop-shadow(0 0 8px rgba(var(--accent-rgb),.75)); }
+    50% { transform: scale(1.06); filter: drop-shadow(0 0 18px rgba(var(--accent-rgb),1)); }
+  }
+  @keyframes sonarWave {
+    0% { transform: scale(.86); opacity: .9; }
+    100% { transform: scale(1.40); opacity: 0; }
+  }
+
+  .spin { transform-origin: center; animation: spin 24s linear infinite; }
+  .spin-r { transform-origin: center; animation: spinr 15s linear infinite; }
+  .spin-f { transform-origin: center; animation: spin 8s linear infinite; }
+  .core-pulse { transform-origin: center; animation: breathe 2.6s ease-in-out infinite; }
+
+  /* BUSY state — accelerated rotation & pulse in chosen theme color */
+  .orb-busy .spin { animation-duration: 6s; }
+  .orb-busy .spin-r { animation-duration: 4s; }
+  .orb-busy .spin-f { animation-duration: 2.2s; }
+  .orb-busy .reactor-svg { animation: busyPulse .95s ease-in-out infinite; }
+  .orb-busy .sonar.s1 { border-color: var(--accent); animation: sonarWave 1.5s ease-out infinite; }
+  .orb-busy .core-fill { stop-color: var(--accent); }
+  .orb-busy .ring-accent { stroke: var(--ice); }
+
+  /* SPEAKING state — bright pulsing sonar waves in chosen theme color */
+  .orb-speak .spin { animation-duration: 8s; }
+  .orb-speak .spin-r { animation-duration: 5s; }
+  .orb-speak .spin-f { animation-duration: 3s; }
+  .orb-speak .reactor-svg { animation: speakPulse .62s ease-in-out infinite; }
+  .orb-speak .sonar.s1 { border-color: var(--accent); animation: sonarWave 1.2s ease-out infinite; }
+  .orb-speak .sonar.s2 { border-color: var(--ice); animation: sonarWave 1.2s ease-out .4s infinite; }
+  .orb-speak .core-fill { stop-color: var(--ice); }
+  .orb-speak .ring-accent { stroke: var(--ice); }
+
+  .wave { display: flex; gap: 3px; align-items: center; height: 22px; }
+  .wave i { width: 3px; height: 5px; background: var(--accent); box-shadow: 0 0 6px var(--accent); border-radius: 2px; transition: height .15s; }
+  .orb-speak .wave i { animation: wv .55s ease-in-out infinite; background: var(--ice); box-shadow: 0 0 9px var(--accent); }
+  .orb-busy .wave i { animation: wv .85s ease-in-out infinite; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  @keyframes wv { 0%,100% { height: 4px; } 50% { height: 21px; } }
+
+  .brand { font-size: 11px; letter-spacing: .24em; color: var(--ice); font-weight: 700; text-align: center; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 9px; letter-spacing: .16em; text-transform: uppercase;
+    padding: 3px 9px; border-radius: 999px;
+    color: var(--accent); border: 1px solid rgba(var(--accent-rgb),.5);
+    background: rgba(var(--accent-rgb),.09);
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+  .orb-busy .pill { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.18); }
+  .orb-busy .pill .dot { background: var(--ice); box-shadow: 0 0 8px var(--accent); }
+  .orb-speak .pill { color: var(--ice); border-color: var(--ice); background: rgba(var(--accent-rgb),.26); }
+  .orb-speak .pill .dot { background: var(--ice); box-shadow: 0 0 10px var(--ice); }
+
+  .mode-btns { display: flex; gap: 4px; flex-wrap: wrap; justify-content: center; margin-top: 2px; }
+  .btn-top {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase;
+    background: rgba(var(--accent-rgb),.06); border: 1px solid rgba(var(--accent-rgb),.32); color: var(--muted);
+    padding: 4px 7px; cursor: pointer;
+  }
+  .btn-top.active { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.18); }
+
+  /* ===== Right: Comms & Style ===== */
+  .right-col { display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; }
+  .hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+  .lbl { font-size: 9px; letter-spacing: .22em; color: var(--muted); text-transform: uppercase; }
+  .lbl b { color: var(--accent); font-weight: 700; }
+
+  /* Style Customizer Drawer */
+  .style-panel {
+    display: none; flex-direction: column; gap: 8px;
+    background: rgba(var(--bg-rgb),.92); border: 1px solid rgba(var(--accent-rgb),.5);
+    padding: 9px 10px; flex-shrink: 0;
+  }
+  .style-panel.show { display: flex; }
+  .st-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .st-lbl { font-size: 9px; letter-spacing: .16em; color: var(--muted); width: 48px; flex-shrink: 0; text-transform: uppercase; }
+  .sw {
+    width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent;
+    cursor: pointer; padding: 0;
+  }
+  .sw.on { border-color: #fff; box-shadow: 0 0 8px currentColor; }
+  .color-pick {
+    width: 28px; height: 22px; border: 1px solid rgba(var(--accent-rgb),.5);
+    background: transparent; cursor: pointer; padding: 0;
+  }
+  .st-chip {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .08em; text-transform: uppercase;
+    padding: 4px 8px; color: var(--muted); border: 1px solid rgba(var(--accent-rgb),.28);
+    background: rgba(var(--accent-rgb),.04); cursor: pointer;
+  }
+  .st-chip.on { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.2); }
+
+  .safety-bar {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(var(--accent-rgb),.16); border: 1px solid var(--accent);
+    padding: 6px 9px; flex-shrink: 0;
+  }
+  .safety-bar.show { display: flex; }
+  .safety-text { font-size: 11px; line-height: 1.3; color: var(--ice); flex: 1; }
+  .safety-btns { display: flex; gap: 6px; flex-shrink: 0; }
+  .btn-ok, .btn-no {
+    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .12em;
+    text-transform: uppercase; padding: 6px 10px; cursor: pointer;
+  }
+  .btn-ok { background: rgba(var(--accent-rgb),.28); color: var(--ice); border: 1px solid var(--accent); }
+  .btn-no { background: rgba(var(--bg-rgb),.6); color: var(--muted); border: 1px solid rgba(var(--accent-rgb),.4); }
+
+  .chat {
+    flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    padding: 3px 2px; -webkit-overflow-scrolling: touch; touch-action: pan-y;
+  }
+  .empty { margin: auto; text-align: center; color: var(--muted); font-size: 11px; letter-spacing: .06em; line-height: 1.5; }
+  .msg {
+    max-width: 94%; padding: 6px 9px; font-size: 12px; line-height: 1.42;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user {
+    align-self: flex-end; color: var(--text);
+    background: rgba(var(--accent-rgb),.07); border-right: 2px solid var(--muted);
+  }
+  .msg.jarvis {
+    align-self: flex-start; color: var(--ice);
+    background: rgba(var(--accent-rgb),.11); border-left: 2px solid var(--accent);
+  }
+  .msg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+  .msg-tools { font-size: 9px; letter-spacing: .1em; color: var(--accent); opacity: .95; }
+  .play-btn {
+    font-family: var(--mono); background: rgba(var(--accent-rgb),.12); border: 1px solid rgba(var(--accent-rgb),.4);
+    color: var(--ice); padding: 2px 6px; font-size: 9px; letter-spacing: .08em; cursor: pointer;
+  }
+
+  .quick { display: flex; gap: 5px; overflow-x: auto; flex-shrink: 0; touch-action: pan-x; padding-bottom: 1px; }
+  .q-btn {
+    font-family: var(--mono); flex: 0 0 auto; font-size: 9px; letter-spacing: .11em; text-transform: uppercase;
+    padding: 5px 8px; color: var(--accent); border: 1px solid rgba(var(--accent-rgb),.36); background: rgba(var(--accent-rgb),.05);
+    cursor: pointer; white-space: nowrap;
+  }
+  .q-btn.hot { color: var(--ice); border-color: var(--accent); background: rgba(var(--accent-rgb),.16); }
+  .q-btn:active { background: rgba(var(--accent-rgb),.24); }
+
+  .composer { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+  .input {
+    font-family: var(--mono); flex: 1; background: rgba(0,0,0,.48); color: var(--ice);
+    border: 1px solid rgba(var(--accent-rgb),.38); padding: 7px 10px; font-size: 12px; outline: none; min-height: 34px;
+  }
+  .input:focus { border-color: var(--accent); box-shadow: 0 0 8px rgba(var(--accent-rgb),.28) inset; }
+  .send {
+    font-family: var(--mono); background: rgba(var(--accent-rgb),.2); color: var(--ice);
+    border: 1px solid var(--accent); padding: 0 13px; min-height: 34px;
+    font-size: 10px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; cursor: pointer;
+    clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+  }
+  .send:disabled { opacity: .4; cursor: not-allowed; }
+  .err { color: var(--ice); background: rgba(var(--accent-rgb),.18); border-left: 2px solid var(--accent); padding: 4px 8px; font-size: 10px; display: none; flex-shrink: 0; }
+</style>
+</head>
+<body data-env="hex">
+<div class="env-layer"></div>
+
+<div class="app">
+  <div class="p reactor-col" id="orbWrap">
+    <div class="reactor-wrap" id="reactorTap" title="Нажми, чтобы повторить последний ответ">
+      <div class="sonar s1"></div>
+      <div class="sonar s2"></div>
+      <svg class="reactor-svg glow" viewBox="0 0 200 200">
+        <defs>
+          <radialGradient id="core2" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#ffffff"/>
+            <stop offset="32%" class="core-fill" stop-color="#29d3ff"/>
+            <stop offset="70%" class="core-fill" stop-color="#29d3ff" stop-opacity=".42"/>
+            <stop offset="100%" class="core-fill" stop-color="#29d3ff" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <g class="spin"><circle class="ring-accent" cx="100" cy="100" r="94" fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="1 4"/></g>
+        <g class="spin-r"><circle class="ring-accent" cx="100" cy="100" r="82" fill="none" stroke="var(--accent)" stroke-width="5" stroke-dasharray="22 8" opacity=".78"/></g>
+        <circle class="ring-accent" cx="100" cy="100" r="68" fill="none" stroke="var(--accent)" stroke-width="1" opacity=".48"/>
+        <g class="spin-f" opacity=".9">
+          <rect x="96" y="34" width="8" height="18" fill="var(--accent)"/>
+          <rect x="96" y="148" width="8" height="18" fill="var(--accent)"/>
+          <rect x="34" y="96" width="18" height="8" fill="var(--accent)"/>
+          <rect x="148" y="96" width="18" height="8" fill="var(--accent)"/>
+          <rect x="54" y="54" width="8" height="16" fill="var(--accent)" transform="rotate(-45 58 62)"/>
+          <rect x="138" y="54" width="8" height="16" fill="var(--accent)" transform="rotate(45 142 62)"/>
+          <rect x="54" y="130" width="8" height="16" fill="var(--accent)" transform="rotate(45 58 138)"/>
+          <rect x="138" y="130" width="8" height="16" fill="var(--accent)" transform="rotate(-45 142 138)"/>
+        </g>
+        <polygon points="100,72 124,114 76,114" fill="none" stroke="var(--ice)" stroke-width="2.2"/>
+        <circle class="core-pulse" cx="100" cy="100" r="35" fill="url(#core2)"/>
+      </svg>
+    </div>
+
+    <div class="wave">
+      <i style="animation-delay:0s"></i><i style="animation-delay:.12s"></i><i style="animation-delay:.22s"></i>
+      <i style="animation-delay:.32s"></i><i style="animation-delay:.18s"></i><i style="animation-delay:.06s"></i>
+      <i style="animation-delay:.28s"></i><i style="animation-delay:.38s"></i><i style="animation-delay:.14s"></i>
+    </div>
+    <div class="brand">Д.Ж.А.Р.В.И.С.</div>
+    <div class="pill"><span class="dot"></span><span id="statusText">НА СВЯЗИ</span></div>
+    <div class="mode-btns">
+      <button id="audioBtn" class="btn-top active" type="button">🔊 Тел.</button>
+      <button id="styleBtn" class="btn-top" type="button">🎨 Стиль</button>
+      <button id="clearBtn" class="btn-top" type="button">Сброс</button>
+    </div>
+  </div>
+
+  <div class="p right-col">
+    <div class="hdr">
+      <div class="lbl"><b>COMMS LOG</b> · STARK HUD</div>
+      <div class="lbl" id="presetBadge">MARK VII</div>
+    </div>
+
+    <div id="stylePanel" class="style-panel">
+      <div class="st-row">
+        <span class="st-lbl">Стиль</span>
+        <button class="st-chip" data-preset="mark7">Mark VII</button>
+        <button class="st-chip" data-preset="hulkbuster">Hulkbuster</button>
+        <button class="st-chip" data-preset="violet">Arc Violet</button>
+        <button class="st-chip" data-preset="stealth">Stealth</button>
+        <button class="st-chip" data-preset="crimson">Crimson</button>
+      </div>
+      <div class="st-row">
+        <span class="st-lbl">Цвет</span>
+        <button class="sw" data-color="#29d3ff" style="background:#29d3ff;color:#29d3ff"></button>
+        <button class="sw" data-color="#ffb547" style="background:#ffb547;color:#ffb547"></button>
+        <button class="sw" data-color="#34d399" style="background:#34d399;color:#34d399"></button>
+        <button class="sw" data-color="#b47aff" style="background:#b47aff;color:#b47aff"></button>
+        <button class="sw" data-color="#ff4d5e" style="background:#ff4d5e;color:#ff4d5e"></button>
+        <input id="colorPicker" class="color-pick" type="color" value="#29d3ff" title="Свой цвет">
+      </div>
+      <div class="st-row">
+        <span class="st-lbl">Фон</span>
+        <button class="st-chip" data-env="hex">Гекс-сетка</button>
+        <button class="st-chip" data-env="scan">Сканлайны</button>
+        <button class="st-chip" data-env="radar">Радар</button>
+        <button class="st-chip" data-env="dots">Точки</button>
+        <button class="st-chip" data-env="clean">Чистый</button>
+      </div>
+      <div class="st-row">
+        <span class="st-lbl">Тема</span>
+        <button class="st-chip" data-pbtheme="terminal">Terminal</button>
+        <button class="st-chip" data-pbtheme="depth">Depth</button>
+        <button class="st-chip" data-pbtheme="neumorphism">Neo</button>
+        <button class="st-chip" data-pbtheme="slate">Slate</button>
+        <button class="st-chip" data-pbtheme="default">Default</button>
+      </div>
+    </div>
+
+    <div id="safetyBar" class="safety-bar">
+      <div id="safetyText" class="safety-text"></div>
+      <div class="safety-btns">
+        <button id="approveBtn" class="btn-ok" type="button">Разрешить</button>
+        <button id="denyBtn" class="btn-no" type="button">Отмена</button>
+      </div>
+    </div>
+
+    <div id="chat" class="chat">
+      <div class="empty">Нажми микрофон слева или введи команду.<br>Джарвис ответит голосом, сэр.</div>
+    </div>
+
+    <div id="errBox" class="err"></div>
+
+    <div class="quick" id="quickBar">
+      <button class="q-btn hot" data-cmd="Джарвис, папочка вернулся">Я вернулся</button>
+      <button class="q-btn" data-cmd="Статус системы">Статус ПК</button>
+      <button class="q-btn" data-cmd="Сделай скриншот">Скриншот</button>
+      <button class="q-btn" data-cmd="Поставь на паузу">Пауза</button>
+      <button class="q-btn" data-cmd="Громкость 50%">Звук 50%</button>
+      <button class="q-btn" data-cmd="Открой браузер">Браузер</button>
+      <button class="q-btn" data-cmd="Какие окна сейчас открыты?">Окна</button>
+    </div>
+
+    <form id="cmdForm" class="composer">
+      <input id="cmdInput" class="input" type="text" placeholder="Команда для Джарвиса..." autocomplete="off">
+      <button id="sendBtn" class="send" type="submit">Send</button>
+    </form>
+  </div>
+</div>
+
+<audio id="player" preload="auto"></audio>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const TOKEN = qs.get('token') || '';
+  const orbWrap = document.getElementById('orbWrap');
+  const reactorTap = document.getElementById('reactorTap');
+  const statusText = document.getElementById('statusText');
+  const audioBtn = document.getElementById('audioBtn');
+  const styleBtn = document.getElementById('styleBtn');
+  const stylePanel = document.getElementById('stylePanel');
+  const presetBadge = document.getElementById('presetBadge');
+  const colorPicker = document.getElementById('colorPicker');
+  const safetyBar = document.getElementById('safetyBar');
+  const safetyText = document.getElementById('safetyText');
+  const approveBtn = document.getElementById('approveBtn');
+  const denyBtn = document.getElementById('denyBtn');
+  const chat = document.getElementById('chat');
+  const cmdForm = document.getElementById('cmdForm');
+  const cmdInput = document.getElementById('cmdInput');
+  const sendBtn = document.getElementById('sendBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const errBox = document.getElementById('errBox');
+  const player = document.getElementById('player');
+
+  const AUDIO_MODES = ['phone', 'pc', 'both', 'off'];
+  const AUDIO_LABELS = { phone: '🔊 Тел.', pc: '🖥 ПК', both: '🔊 Оба', off: '🔇 Тихо' };
+  const PRESETS = {
+    mark7:      { name: 'MARK VII',    pb_theme: 'terminal',    accent: '#29d3ff', env: 'hex',   bg: '#02070d', ice: '#dff9ff', muted: '#6fa7bd' },
+    hulkbuster: { name: 'HULKBUSTER',  pb_theme: 'terminal',    accent: '#ffb547', env: 'scan',  bg: '#0c0702', ice: '#fff2d6', muted: '#b89660' },
+    violet:     { name: 'ARC VIOLET',  pb_theme: 'depth',       accent: '#b47aff', env: 'dots',  bg: '#080412', ice: '#f0e3ff', muted: '#9c82ba' },
+    stealth:    { name: 'STEALTH',     pb_theme: 'slate',       accent: '#34d399', env: 'radar', bg: '#030b09', ice: '#d8fff0', muted: '#649e89' },
+    crimson:    { name: 'CRIMSON',     pb_theme: 'neumorphism', accent: '#ff4d5e', env: 'radar', bg: '#0f0306', ice: '#ffe0e4', muted: '#b5747d' },
+  };
+
+  let theme = { preset: 'mark7', pb_theme: 'terminal', accent: '#29d3ff', env: 'hex', bg: '#02070d', ice: '#dff9ff', muted: '#6fa7bd' };
+  let audioMode = 'phone';
+  let currentConfirmId = null;
+  let pollTimer = null;
+  let lastRenderSig = '';
+  let lastPlayedId = null;
+  let lastAudioId = null;
+  let initialized = false;
+  let isSpeaking = false;
+
+  const hexToRgb = (hex) => {
+    const h = hex.replace('#', '');
+    const n = parseInt(h, 16);
+    return `${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}`;
+  };
+
+  function hsvToHex(h, s, v) {
+    const f = (n) => {
+      const k = (n + h * 6) % 6;
+      const val = v - v * s * Math.max(Math.min(k, 4 - k, 1), 0);
+      return Math.round(val * 255).toString(16).padStart(2, '0');
+    };
+    return '#' + f(5) + f(3) + f(1);
+  }
+
+  function derivePalette(hex) {
+    const hStr = hex.replace('#', '');
+    const r = parseInt(hStr.slice(0,2), 16) / 255;
+    const g = parseInt(hStr.slice(2,4), 16) / 255;
+    const b = parseInt(hStr.slice(4,6), 16) / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+    let h = 0;
+    if (d !== 0) {
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+      else if (max === g) h = ((b - r) / d + 2) / 6;
+      else h = ((r - g) / d + 4) / 6;
+    }
+    const s = max === 0 ? 0 : d / max;
+    return {
+      bg: hsvToHex(h, Math.min(0.82, Math.max(0.35, s * 0.9)), 0.06),
+      ice: hsvToHex(h, Math.min(0.18, s * 0.25), 0.99),
+      muted: hsvToHex(h, Math.min(0.42, s * 0.52), 0.72),
+    };
+  }
+
+  function applyTheme(t) {
+    if (!t) return;
+    theme = Object.assign({}, theme, t);
+    const pal = derivePalette(theme.accent);
+    document.documentElement.style.setProperty('--accent', theme.accent);
+    document.documentElement.style.setProperty('--accent-rgb', hexToRgb(theme.accent));
+    document.documentElement.style.setProperty('--bg', pal.bg);
+    document.documentElement.style.setProperty('--bg-rgb', hexToRgb(pal.bg));
+    document.documentElement.style.setProperty('--ice', pal.ice);
+    document.documentElement.style.setProperty('--text', pal.ice);
+    document.documentElement.style.setProperty('--muted', pal.muted);
+    document.querySelectorAll('.core-fill').forEach(el => el.setAttribute('stop-color', theme.accent));
+    document.body.setAttribute('data-env', theme.env || 'hex');
+    colorPicker.value = theme.accent;
+    presetBadge.textContent = (PRESETS[theme.preset] && PRESETS[theme.preset].name) || (theme.pb_theme || 'CUSTOM').toUpperCase();
+    document.querySelectorAll('[data-preset]').forEach(b => b.classList.toggle('on', b.dataset.preset === theme.preset));
+    document.querySelectorAll('[data-env]').forEach(b => b.classList.toggle('on', b.dataset.env === theme.env));
+    document.querySelectorAll('[data-pbtheme]').forEach(b => b.classList.toggle('on', b.dataset.pbtheme === theme.pb_theme));
+    document.querySelectorAll('[data-color]').forEach(b => b.classList.toggle('on', b.dataset.color.toLowerCase() === theme.accent.toLowerCase()));
+  }
+
+  async function saveTheme(patch) {
+    applyTheme(patch);
+    try {
+      await api('/api/theme', { method: 'POST', body: JSON.stringify(theme) });
+    } catch (e) {
+      setErr('Не удалось сохранить стиль: ' + e.message);
+    }
+  }
+
+  function updateStatusLabel(busy, tool) {
+    if (isSpeaking) {
+      statusText.textContent = 'ГОВОРЮ, СЭР';
+    } else if (busy) {
+      statusText.textContent = tool ? tool : 'ВЫПОЛНЯЮ...';
+    } else {
+      statusText.textContent = 'НА СВЯЗИ';
+    }
+  }
+
+  player.addEventListener('play', () => { isSpeaking = true; orbWrap.classList.add('orb-speak'); updateStatusLabel(false); });
+  player.addEventListener('ended', () => { isSpeaking = false; orbWrap.classList.remove('orb-speak'); updateStatusLabel(false); });
+  player.addEventListener('error', () => { isSpeaking = false; orbWrap.classList.remove('orb-speak'); updateStatusLabel(false); });
+
+  function playMsgAudio(msgId) {
+    player.src = `/api/audio/${encodeURIComponent(msgId)}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+    player.play().catch(() => {});
+  }
+
+  reactorTap.addEventListener('click', () => {
+    if (lastAudioId) playMsgAudio(lastAudioId);
+  });
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign(
+      { 'Authorization': 'Bearer ' + TOKEN },
+      opts.body ? { 'Content-Type': 'application/json' } : {},
+      opts.headers || {}
+    );
+    const res = await fetch(path, Object.assign({}, opts, { headers, cache: 'no-store' }));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function setErr(msg) {
+    if (!msg) { errBox.style.display = 'none'; errBox.textContent = ''; return; }
+    errBox.style.display = 'block';
+    errBox.textContent = msg;
+  }
+
+  function updateAudioButton() {
+    audioBtn.textContent = AUDIO_LABELS[audioMode] || '🔊 Тел.';
+    audioBtn.classList.toggle('active', audioMode !== 'off');
+  }
+
+  function render(state) {
+    if (state.theme && JSON.stringify(state.theme) !== JSON.stringify(theme)) {
+      applyTheme(state.theme);
+    }
+    if (state.audio_mode && AUDIO_LABELS[state.audio_mode]) {
+      audioMode = state.audio_mode;
+      updateAudioButton();
+    }
+    orbWrap.classList.toggle('orb-busy', !!state.busy);
+    updateStatusLabel(!!state.busy, state.current_tool);
+
+    const pending = state.pending || [];
+    if (pending.length) {
+      const p = pending[0];
+      currentConfirmId = p.confirm_id;
+      safetyText.textContent = `Подтвердите (${p.action}): ${p.details}`;
+      safetyBar.classList.add('show');
+    } else {
+      currentConfirmId = null;
+      safetyBar.classList.remove('show');
+    }
+
+    const msgs = state.messages || [];
+    const lastJarvis = [...msgs].reverse().find(m => m.role === 'jarvis' && m.status === 'done' && m.has_audio);
+    if (lastJarvis) lastAudioId = lastJarvis.id;
+    if (!initialized) {
+      initialized = true;
+      if (lastJarvis) lastPlayedId = lastJarvis.id;
+    } else if (lastJarvis && lastJarvis.id !== lastPlayedId) {
+      lastPlayedId = lastJarvis.id;
+      if (audioMode === 'phone' || audioMode === 'both') playMsgAudio(lastJarvis.id);
+    }
+
+    const sig = JSON.stringify(msgs);
+    if (sig !== lastRenderSig) {
+      lastRenderSig = sig;
+      const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 48;
+      chat.textContent = '';
+      if (!msgs.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'Нажми микрофон слева или введи команду. Джарвис ответит голосом, сэр.';
+        chat.appendChild(empty);
+      } else {
+        msgs.forEach(m => {
+          const el = document.createElement('div');
+          el.className = 'msg ' + (m.role === 'user' ? 'user' : 'jarvis');
+          if (m.role !== 'user' && ((m.tools && m.tools.length) || m.has_audio)) {
+            const head = document.createElement('div');
+            head.className = 'msg-head';
+            const t = document.createElement('span');
+            t.className = 'msg-tools';
+            t.textContent = (m.tools && m.tools.length) ? ('⚙ ' + m.tools.join(' → ')) : 'J.A.R.V.I.S.';
+            head.appendChild(t);
+            if (m.has_audio) {
+              const pbtn = document.createElement('button');
+              pbtn.type = 'button';
+              pbtn.className = 'play-btn';
+              pbtn.textContent = '▶ ГОЛОС';
+              pbtn.onclick = () => playMsgAudio(m.id);
+              head.appendChild(pbtn);
+            }
+            el.appendChild(head);
+          }
+          const body = document.createElement('div');
+          body.textContent = m.text || (m.status === 'running' ? 'Выполняю...' : '');
+          el.appendChild(body);
+          chat.appendChild(el);
+        });
+      }
+      if (atBottom) chat.scrollTop = chat.scrollHeight;
+    }
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, (state.busy || pending.length) ? 450 : 1200);
+  }
+
+  async function poll() {
+    try {
+      const state = await api('/api/state');
+      setErr('');
+      render(state);
+    } catch (e) {
+      setErr('Нет связи с Джарвисом: ' + e.message);
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(poll, 3000);
+    }
+  }
+
+  async function sendCommand(text) {
+    text = text.trim();
+    if (!text) return;
+    setErr('');
+    sendBtn.disabled = true;
+    try {
+      await api('/api/command', { method: 'POST', body: JSON.stringify({ text }) });
+      cmdInput.value = '';
+      poll();
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      sendBtn.disabled = false;
+    }
+  }
+
+  styleBtn.addEventListener('click', () => {
+    const open = stylePanel.classList.toggle('show');
+    styleBtn.classList.toggle('active', open);
+  });
+  stylePanel.addEventListener('click', e => {
+    const p = e.target.closest('[data-preset]');
+    if (p) {
+      const pr = PRESETS[p.dataset.preset];
+      if (pr) saveTheme({ preset: p.dataset.preset, accent: pr.accent, env: pr.env });
+      return;
+    }
+    const c = e.target.closest('[data-color]');
+    if (c) { saveTheme({ preset: 'custom', accent: c.dataset.color }); return; }
+    const ev = e.target.closest('[data-env]');
+    if (ev) { saveTheme({ preset: 'custom', env: ev.dataset.env }); return; }
+    const pt = e.target.closest('[data-pbtheme]');
+    if (pt) { saveTheme({ preset: 'custom', pb_theme: pt.dataset.pbtheme }); return; }
+  });
+  colorPicker.addEventListener('input', () => saveTheme({ preset: 'custom', accent: colorPicker.value }));
+
+  audioBtn.addEventListener('click', async () => {
+    const next = AUDIO_MODES[(AUDIO_MODES.indexOf(audioMode) + 1) % AUDIO_MODES.length];
+    try {
+      const r = await api('/api/audio-mode', { method: 'POST', body: JSON.stringify({ mode: next }) });
+      audioMode = r.audio_mode;
+      updateAudioButton();
+    } catch (e) { setErr(e.message); }
+  });
+  cmdForm.addEventListener('submit', e => { e.preventDefault(); sendCommand(cmdInput.value); });
+  document.getElementById('quickBar').addEventListener('click', e => {
+    const btn = e.target.closest('[data-cmd]');
+    if (btn) sendCommand(btn.getAttribute('data-cmd'));
+  });
+  approveBtn.addEventListener('click', async () => {
+    if (!currentConfirmId) return;
+    await api('/api/confirm', { method: 'POST', body: JSON.stringify({ confirm_id: currentConfirmId, approved: true }) });
+    poll();
+  });
+  denyBtn.addEventListener('click', async () => {
+    if (!currentConfirmId) return;
+    await api('/api/confirm', { method: 'POST', body: JSON.stringify({ confirm_id: currentConfirmId, approved: false }) });
+    poll();
+  });
+  clearBtn.addEventListener('click', async () => {
+    await api('/api/clear', { method: 'POST', body: '{}' });
+    lastPlayedId = null;
+    lastAudioId = null;
+    poll();
+  });
+
+  applyTheme(theme);
+  poll();
+})();
+</script>
+</body>
+</html>

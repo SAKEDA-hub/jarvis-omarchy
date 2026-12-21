@@ -114,6 +114,8 @@ class JarvisTTS:
         self._piper_voice: Any = None
         self._piper_sr: int = 22050
         self._piper_lock = threading.Lock()
+        self._wav_cache: dict[str, np.ndarray] = {}
+        self._wav_lock = threading.Lock()
         self._active_session: StreamingTTSSession | None = None
         self._playing = False
         self.on_audio_level: Any = None
@@ -326,6 +328,81 @@ class JarvisTTS:
             cleaned, voice=cfg.voice, rate=cfg.rate, pitch=cfg.pitch, volume=cfg.volume
         ).save(str(mp3_path))
         return mp3_path
+
+    def _load_wav_pcm(self, wav_path: Path) -> np.ndarray | None:
+        key = str(wav_path)
+        with self._wav_lock:
+            cached = self._wav_cache.get(key)
+        if cached is not None:
+            return cached
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
+        chunks: list[np.ndarray] = []
+        with av.open(key, mode="r") as container:
+            for frame in container.decode(audio=0):
+                for r in resampler.resample(frame):
+                    chunks.append(r.to_ndarray().reshape(-1).astype(np.int16, copy=False))
+            for r in resampler.resample(None):
+                chunks.append(r.to_ndarray().reshape(-1).astype(np.int16, copy=False))
+        if not chunks:
+            return None
+        pcm = np.concatenate(chunks)
+        with self._wav_lock:
+            self._wav_cache[key] = pcm
+        return pcm
+
+    def preload_wav_files(self, paths: list[Path]) -> None:
+        """Warm in-memory PCM cache for instant (<5ms) playback of movie voice pack clips."""
+        for p in paths:
+            if p.is_file():
+                try:
+                    self._load_wav_pcm(p)
+                except Exception:
+                    pass
+
+    def play_wav_file(self, wav_path: Path) -> None:
+        """Play a pre-recorded WAV clip asynchronously through PipeWire (sounddevice)."""
+        if not wav_path.is_file():
+            return
+        self.stop()
+
+        def _worker() -> None:
+            try:
+                pcm = self._load_wav_pcm(wav_path)
+                if pcm is None:
+                    return
+                sr = 24000
+                chunk_frames = max(512, sr // 25)
+                self._playing = True
+                if self.on_speaking_change:
+                    try:
+                        self.on_speaking_change(True)
+                    except Exception:
+                        pass
+                with sd.OutputStream(samplerate=sr, channels=1, dtype="int16", blocksize=chunk_frames) as stream:
+                    for pos in range(0, pcm.size, chunk_frames):
+                        if not self._playing:
+                            break
+                        sl = pcm[pos : pos + chunk_frames]
+                        if self.on_audio_level is not None:
+                            rms = float(np.sqrt(np.mean(sl.astype(np.float32) ** 2)))
+                            self.on_audio_level(min(1.0, rms / 7200.0))
+                        stream.write(sl.reshape(-1, 1))
+            except Exception as exc:
+                log.warning("play_wav_file failed (%s): %s", wav_path.name, exc)
+            finally:
+                self._playing = False
+                if self.on_audio_level:
+                    try:
+                        self.on_audio_level(0.0)
+                    except Exception:
+                        pass
+                if self.on_speaking_change:
+                    try:
+                        self.on_speaking_change(False)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="jarvis_wav_play", daemon=True).start()
 
     def shutdown(self) -> None:
         self.stop()

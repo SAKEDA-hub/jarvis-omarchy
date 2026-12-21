@@ -17,6 +17,7 @@ from jarvis.core.plugin_loader import PluginRegistry
 from jarvis.core.router import CommandRouter
 from jarvis.core.safety import SafetyGate
 from jarvis.logger import LatencyMetrics
+from jarvis.voice.sound_pack import JarvisSoundPack
 from tools.base import ToolContext
 
 log = logging.getLogger("jarvis.core")
@@ -65,6 +66,8 @@ _DIRECT_REPLY_TOOLS = {
     "remember_fact",
     "click_ui_element",
     "click_on_screen_visual",
+    "click_and_type",
+    "wait_seconds",
 }
 
 
@@ -91,6 +94,7 @@ class CoreResponse:
     metrics: LatencyMetrics = field(default_factory=LatencyMetrics)
     handled_safety: bool = False
     is_wake_ack: bool = False
+    sound_clip: Path | None = None
 
 
 class JarvisCore:
@@ -106,6 +110,7 @@ class JarvisCore:
             user_title=settings.assistant.user_title,
         )
         self.llm = LLMClient(settings)
+        self.sound_pack = JarvisSoundPack()
         self._initialized = False
         self._active_until: float = 0.0
         self.on_tool_status: Callable[[str, str], None] | None = None
@@ -191,17 +196,22 @@ class JarvisCore:
         window = max(0, int(self.settings.assistant.conversation_window_sec))
 
         if wake_idx is not None:
-            self._active_until = now + window
             remaining = " ".join(tokens[wake_idx + 1 :]).strip()
             remaining = re.sub(r"^[\s,.:;!?—-]+", "", remaining).strip()
             if not remaining:
+                # Only said "Джарвис" -> open one-shot wake window for the command that follows
+                self._active_until = now + max(6, window or 8)
                 return True, True, ""
+            # Command included with wake word -> execute this command and close window immediately
+            self._active_until = 0.0
             return True, False, remaining
 
-        # If require_wake_word is OFF or we're inside the active post-wake window
-        if not self.settings.assistant.require_wake_word or now <= self._active_until:
-            if window > 0 and now <= self._active_until:
-                self._active_until = now + window
+        # If require_wake_word is OFF or we're inside the active one-shot post-wake window
+        if not self.settings.assistant.require_wake_word:
+            return True, False, raw
+        if now <= self._active_until:
+            # Consume the one-shot wake window so he won't keep listening after replying
+            self._active_until = 0.0
             return True, False, raw
 
         return False, False, raw
@@ -245,7 +255,7 @@ class JarvisCore:
             log.info(metrics.format_summary())
             return CoreResponse(text=reply, tier="T0_SAFETY", metrics=metrics, handled_safety=True)
 
-        # Wake-word handling for voice source (supports fuzzy "Джарвис" + 12s active follow-up window)
+        # Wake-word handling for voice source (one-shot after "Джарвис" or PTT button; never lingers after reply)
         if source == "pc_voice":
             activated, wake_only, cleaned_text = self._match_wake_word(user_text)
             if not activated:
@@ -253,17 +263,31 @@ class JarvisCore:
                 return CoreResponse(text="", tier="IGNORED", metrics=metrics)
             if wake_only:
                 ack = self._format_sir_reply(self.settings.assistant.wake_reply or "Слушаю")
-                await self._emit_chunk(on_text_chunk, ack)
+                clip = self.sound_pack.pick_for_wake()
+                if not clip:
+                    await self._emit_chunk(on_text_chunk, ack)
                 metrics.tier = "T0_WAKE"
                 metrics.route_ms = metrics.mark_elapsed_ms(t_start)
                 metrics.llm_total_ms = metrics.route_ms
                 log.info("%s | wake_ack", metrics.format_summary())
-                return CoreResponse(text=ack, tier="T0_WAKE", metrics=metrics, is_wake_ack=True)
+                return CoreResponse(text=ack, tier="T0_WAKE", metrics=metrics, is_wake_ack=True, sound_clip=clip)
+            # Ensure window is closed once a voice command is accepted
+            self.reset_wake_window()
         else:
             cleaned_text = user_text.strip()
 
         if not cleaned_text:
             return CoreResponse(text="", tier="EMPTY", metrics=metrics)
+
+        # 0.5. Movie voice pack phrase triggers ("Джарвис, папочка вернулся" / "я вернулся" -> "С возвращением, сэр.")
+        phrase_match = self.sound_pack.match_phrase(cleaned_text)
+        if phrase_match is not None:
+            reply_text, clip_path = phrase_match
+            metrics.tier = "T0_SOUNDPACK"
+            metrics.route_ms = metrics.mark_elapsed_ms(t_start)
+            metrics.llm_total_ms = metrics.route_ms
+            log.info("%s | sound_pack=%s", metrics.format_summary(), clip_path.name)
+            return CoreResponse(text=reply_text, tier="T0_SOUNDPACK", metrics=metrics, sound_clip=clip_path)
 
         # Route decision
         t_route = time.perf_counter()
@@ -305,7 +329,11 @@ class JarvisCore:
             if result.ok:
                 reply = self._format_sir_reply(reply)
 
-            await self._emit_chunk(on_text_chunk, reply)
+            clip = self.sound_pack.pick_for_tools([decision.fast_tool], cleaned_text) if result.ok else None
+            if clip is not None:
+                reply = self.sound_pack.text_for_clip(clip)
+            else:
+                await self._emit_chunk(on_text_chunk, reply)
             await self.memory.add_message("assistant", reply, source=source)
             metrics.llm_total_ms = metrics.mark_elapsed_ms(t_start)
             log.info("%s | reason=%s", metrics.format_summary(), decision.reason)
@@ -314,6 +342,7 @@ class JarvisCore:
                 tier=decision.tier,
                 attachments=list(result.attachments),
                 metrics=metrics,
+                sound_clip=clip,
             )
 
         # ── TIER 1 (Fast LLM with reasoning_effort=none) & TIER 2 (Smart / Vision) ──
@@ -339,13 +368,28 @@ class JarvisCore:
 
         all_attachments: list[Path] = []
         final_text_parts: list[str] = []
+        tools_used: list[str] = []
+        all_tools_ok = True
         total_tool_ms = 0.0
         first_token_seen = False
+        chosen_clip: Path | None = None
+
+        _multi_step_markers = (
+            "напиши", "отправ", "сообщен", "контакт", "чат", "клик", "нажм",
+            "введ", "напечат", "выбер", "потом", "затем", " и ", "чтобы",
+        )
+        is_multi_step_intent = (
+            decision.tier == "T2_SMART"
+            or any(m in cleaned_text.lower() for m in _multi_step_markers)
+        )
 
         for _step in range(self.settings.assistant.max_tool_steps):
             t_turn = time.perf_counter()
             step_text_chunks: list[str] = []
             step_tool_calls: list[ToolCallRequest] = []
+            # On action/command turns, buffer text until we know whether tools were called
+            # so TTS never wastes time voicing filler before or after an action command.
+            buffer_text = is_multi_step_intent or bool(tools_used)
 
             async for event in self.llm.stream_turn(
                 tier=decision.tier,
@@ -359,11 +403,22 @@ class JarvisCore:
                         metrics.llm_ttft_ms = metrics.mark_elapsed_ms(t_turn)
                     step_text_chunks.append(event.text)
                     final_text_parts.append(event.text)
-                    await self._emit_chunk(on_text_chunk, event.text)
+                    if not buffer_text:
+                        await self._emit_chunk(on_text_chunk, event.text)
                 elif event.kind == "tool_calls":
                     step_tool_calls.extend(event.tool_calls)
 
             if not step_tool_calls:
+                # If this was a multi-step action-only command that succeeded, skip verbose LLM TTS
+                # and respond instantly with a pre-recorded movie phrase ("Да, сэр.", "Есть.", etc.).
+                if all_tools_ok and self.sound_pack.is_action_only(tools_used):
+                    clip_match = self.sound_pack.reply_for_tools(tools_used, cleaned_text)
+                    if clip_match is not None:
+                        clip_text, chosen_clip = clip_match
+                        final_text_parts = [clip_text]
+                        break
+                if buffer_text and step_text_chunks:
+                    await self._emit_chunk(on_text_chunk, "".join(step_text_chunks))
                 break
 
             # Execute requested tool(s)
@@ -375,32 +430,32 @@ class JarvisCore:
                 finally:
                     self._emit_tool_status("done", tc.name)
                 total_tool_ms += elapsed
+                tools_used.append(tc.name)
+                if not res.ok:
+                    all_tools_ok = False
                 all_attachments.extend(res.attachments)
                 tool_results.append((tc, res))
 
             # ULTRA-LOW LATENCY SHORTCUT: single direct-action tool succeeded with no data payload
-            # ONLY short-circuit for simple single-step requests (never interrupt multi-step GUI/messaging chains!)
-            _multi_step_markers = (
-                "напиши", "отправ", "сообщен", "контакт", "чат", "клик", "нажм",
-                "введ", "напечат", "выбер", "потом", "затем", " и ", "чтобы",
-            )
-            is_multi_step_intent = (
-                decision.tier == "T2_SMART"
-                or any(m in cleaned_text.lower() for m in _multi_step_markers)
-            )
+            # Reply immediately with a pre-recorded movie clip — zero 2nd LLM round-trip & zero TTS synthesis!
             if (
                 not is_multi_step_intent
                 and len(tool_results) == 1
-                and not final_text_parts
                 and tool_results[0][0].name in _DIRECT_REPLY_TOOLS
                 and tool_results[0][1].ok
                 and tool_results[0][1].data is None
             ):
-                direct_msg = self._format_sir_reply(
-                    tool_results[0][1].spoken_hint or tool_results[0][1].message
+                clip_match = self.sound_pack.reply_for_tools(
+                    [tool_results[0][0].name], cleaned_text
                 )
-                final_text_parts.append(direct_msg)
-                await self._emit_chunk(on_text_chunk, direct_msg)
+                if clip_match is not None:
+                    direct_msg, chosen_clip = clip_match
+                else:
+                    direct_msg = self._format_sir_reply(
+                        tool_results[0][1].spoken_hint or tool_results[0][1].message
+                    )
+                    await self._emit_chunk(on_text_chunk, direct_msg)
+                final_text_parts = [direct_msg]
                 if not first_token_seen:
                     metrics.llm_ttft_ms = metrics.mark_elapsed_ms(t_turn)
                 break
@@ -437,9 +492,20 @@ class JarvisCore:
             metrics.tool_ms = round(total_tool_ms, 1)
 
         final_reply = "".join(final_text_parts).strip()
+        # Never echo raw code blocks or command calls back in voice/action replies
+        if tools_used and ("```" in final_reply or "`" in final_reply):
+            final_reply = re.sub(r"```[\s\S]*?```", "", final_reply)
+            final_reply = re.sub(r"`[^`]+`", "", final_reply)
+            final_reply = re.sub(r"\s{2,}", " ", final_reply).strip()
         if not final_reply:
-            final_reply = self._format_sir_reply("Задача выполнена")
-            await self._emit_chunk(on_text_chunk, final_reply)
+            if all_tools_ok and self.sound_pack.is_action_only(tools_used):
+                clip_match = self.sound_pack.reply_for_tools(tools_used, cleaned_text)
+                if clip_match is not None:
+                    final_reply, chosen_clip = clip_match
+            if not final_reply:
+                final_reply = self._format_sir_reply("Задача выполнена")
+                if chosen_clip is None:
+                    await self._emit_chunk(on_text_chunk, final_reply)
 
         await self.memory.add_message("assistant", final_reply, source=source)
         metrics.llm_total_ms = metrics.mark_elapsed_ms(t_start)
@@ -450,4 +516,5 @@ class JarvisCore:
             tier=decision.tier,
             attachments=all_attachments,
             metrics=metrics,
+            sound_clip=chosen_clip,
         )

@@ -140,8 +140,13 @@ class VoicePipeline:
                 if response.is_wake_ack:
                     if self._on_wake_triggered:
                         self._on_wake_triggered(response.text)
-                    session.finish()
-                    await session.wait_first_audio_or_done(timeout=4.0)
+                    if response.sound_clip:
+                        session.abort()
+                        self.tts.play_wav_file(response.sound_clip)
+                        await asyncio.sleep(0.15)
+                    else:
+                        session.finish()
+                        await session.wait_first_audio_or_done(timeout=4.0)
                     # Wait briefly until wake acknowledgement finishes playing, then keep listening open!
                     while self.tts.is_playing():
                         await asyncio.sleep(0.05)
@@ -151,7 +156,11 @@ class VoicePipeline:
 
                 if not announced_user and self._on_user_text:
                     self._on_user_text(text)
-                session.finish()
+                if response.sound_clip:
+                    session.abort()
+                    self.tts.play_wav_file(response.sound_clip)
+                else:
+                    session.finish()
                 if self._on_assistant_done and response.text:
                     self._on_assistant_done(response.text)
                 await session.wait_first_audio_or_done()
@@ -159,6 +168,10 @@ class VoicePipeline:
                     total_fa = round((stt_ms or 0.0) + session.first_audio_ms, 1)
                     if self._on_latency:
                         self._on_latency(total_fa, response.tier)
+                # Always return to STANDBY after handling a command so he won't keep listening
+                self.core.reset_wake_window()
+                if not self.tts.is_playing():
+                    self._emit_state("MUTED" if self.stt.is_muted else "STANDBY")
             except asyncio.CancelledError:
                 session.abort()
                 self.tts.stop()
@@ -181,6 +194,17 @@ class VoicePipeline:
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
         self.core.safety.register_notifier(self._notify_safety_voice)
+        # Pre-decode frequently used movie voice pack WAVs in background for instant (<5ms) playback
+        def _preload_clips() -> None:
+            from jarvis.voice.sound_pack import CLIPS
+            paths = [
+                self.core.sound_pack.pack_dir / name
+                for names in CLIPS.values()
+                for name in names
+            ]
+            self.tts.preload_wav_files(list(dict.fromkeys(paths)))
+
+        threading.Thread(target=_preload_clips, name="jarvis_wav_preload", daemon=True).start()
         self._stt_thread = threading.Thread(
             target=self.stt.start_listening,
             kwargs={

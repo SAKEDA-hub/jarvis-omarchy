@@ -474,7 +474,12 @@ class JarvisDesktopBridge(QObject):
             resp = await self._core.handle_input(
                 text, source="pc_text", channel="voice", on_text_chunk=_on_chunk
             )
-            if session is not None:
+            if resp.sound_clip:
+                if session is not None:
+                    session.abort()
+                if self._tts and not self._tts_muted:
+                    self._tts.play_wav_file(resp.sound_clip)
+            elif session is not None:
                 session.finish()
                 await session.wait_first_audio_or_done(timeout=8.0)
             if resp.text:

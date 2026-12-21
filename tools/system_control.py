@@ -450,6 +450,9 @@ async def media_control(ctx: ToolContext, action: str) -> ToolResult:
     return ToolResult(ok=True, message=f"Медиа-команда «{action}» выполнена.")
 
 
+_HYPRCTL_MODE: str | None = None
+
+
 @tool(
     name="hyprland_control",
     description="Управление Hyprland в Omarchy: переключить workspace (switch_workspace), перенести окно (move_to_workspace), плавающий режим (toggle_floating), на весь экран (toggle_fullscreen), перезагрузить конфиг (reload).",
@@ -473,6 +476,7 @@ async def media_control(ctx: ToolContext, action: str) -> ToolResult:
     category="system",
 )
 async def hyprland_control(ctx: ToolContext, action: str, workspace: int = 1) -> ToolResult:
+    global _HYPRCTL_MODE
     if not shutil.which("hyprctl"):
         return ToolResult(ok=False, message="hyprctl не найден (не сессия Hyprland).")
 
@@ -490,12 +494,18 @@ async def hyprland_control(ctx: ToolContext, action: str, workspace: int = 1) ->
         "toggle_fullscreen": ["hyprctl", "dispatch", "fullscreen", "1"],
         "reload": ["hyprctl", "reload"],
     }
-    cmd = lua_cmds.get(action)
-    if not cmd:
+    if action not in lua_cmds:
         return ToolResult(ok=False, message=f"Неизвестное действие Hyprland: {action}")
-    rc, _, err = await asyncio.to_thread(_run_cmd, cmd)
-    if rc != 0 and action != "reload":
+    if _HYPRCTL_MODE == "legacy" and action != "reload":
         rc, _, err = await asyncio.to_thread(_run_cmd, legacy_cmds[action])
+    else:
+        rc, _, err = await asyncio.to_thread(_run_cmd, lua_cmds[action])
+        if rc != 0 and action != "reload":
+            rc, _, err = await asyncio.to_thread(_run_cmd, legacy_cmds[action])
+            if rc == 0:
+                _HYPRCTL_MODE = "legacy"
+        elif rc == 0 and action != "reload":
+            _HYPRCTL_MODE = "lua"
     if rc != 0:
         return ToolResult(ok=False, message=f"Ошибка hyprctl: {err}")
     return ToolResult(ok=True, message=f"Hyprland: {action} выполнено.")
@@ -537,7 +547,7 @@ def _read_linux_gpu_summary() -> str | None:
 )
 async def system_status(ctx: ToolContext) -> ToolResult:
     def _collect() -> str:
-        cpu = psutil.cpu_percent(interval=0.12)
+        cpu = psutil.cpu_percent(interval=0.05)
         vm = psutil.virtual_memory()
         disk = psutil.disk_usage("/")
         lines = [

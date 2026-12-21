@@ -15,6 +15,12 @@ log = logging.getLogger("jarvis.uinput")
 
 ABS_MAX = 10000
 
+_TERMINAL_CLASSES = {
+    "foot", "alacritty", "ghostty", "kitty", "wezterm",
+    "org.wezfurlong.wezterm", "konsole", "gnome-terminal",
+    "xfce4-terminal", "warp", "rio",
+}
+
 
 class WaylandInputController:
     """Persistent /dev/uinput absolute pointer + keyboard (1-pixel accuracy across any HiDPI scale)."""
@@ -23,6 +29,8 @@ class WaylandInputController:
         self._lock = threading.Lock()
         self._ui: Any = None
         self._key_map: dict[str, int] = {}
+        self._mon_size_cache: tuple[float, float] | None = None
+        self._mon_size_ts: float = 0.0
         atexit.register(self.close)
 
     def _ensure_device(self) -> Any:
@@ -55,6 +63,14 @@ class WaylandInputController:
             "f1": e.KEY_F1, "f2": e.KEY_F2, "f3": e.KEY_F3, "f4": e.KEY_F4,
             "f5": e.KEY_F5, "f6": e.KEY_F6, "f7": e.KEY_F7, "f8": e.KEY_F8,
             "f9": e.KEY_F9, "f10": e.KEY_F10, "f11": e.KEY_F11, "f12": e.KEY_F12,
+            "minus": e.KEY_MINUS, "-": e.KEY_MINUS,
+            "equal": e.KEY_EQUAL, "=": e.KEY_EQUAL,
+            "comma": e.KEY_COMMA, ",": e.KEY_COMMA,
+            "dot": e.KEY_DOT, "period": e.KEY_DOT, ".": e.KEY_DOT,
+            "slash": e.KEY_SLASH, "/": e.KEY_SLASH,
+            "backslash": e.KEY_BACKSLASH, "\\": e.KEY_BACKSLASH,
+            "semicolon": e.KEY_SEMICOLON, ";": e.KEY_SEMICOLON,
+            "grave": e.KEY_GRAVE, "`": e.KEY_GRAVE,
         }
 
         all_keys = sorted(set(self._key_map.values()) | {e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE})
@@ -68,26 +84,42 @@ class WaylandInputController:
         }
         self._ui = UInput(caps, name="jarvis-virtual-input", input_props=[e.INPUT_PROP_DIRECT])
         # Give libinput / Hyprland a moment to register the new virtual input device
-        time.sleep(0.22)
+        time.sleep(0.14)
         log.info("Kernel /dev/uinput virtual mouse & keyboard ready")
         return self._ui
 
-    @staticmethod
-    def get_logical_monitor_size() -> tuple[float, float]:
-        """Return active Hyprland monitor logical (width, height) accounting for fractional scale."""
+    def get_logical_monitor_size(self) -> tuple[float, float]:
+        """Return active Hyprland monitor logical (width, height), cached briefly for speed."""
+        now = time.monotonic()
+        if self._mon_size_cache is not None and (now - self._mon_size_ts) < 5.0:
+            return self._mon_size_cache
         if shutil.which("hyprctl"):
             try:
-                out = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=2.0)
+                out = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=1.5)
                 monitors = json.loads(out)
                 focused = next((m for m in monitors if m.get("focused")), monitors[0] if monitors else None)
                 if focused:
                     scale = float(focused.get("scale", 1.0) or 1.0)
-                    w = float(focused.get("width", 1920)) / scale
-                    h = float(focused.get("height", 1080)) / scale
-                    return max(320.0, w), max(240.0, h)
+                    w = max(320.0, float(focused.get("width", 1920)) / scale)
+                    h = max(240.0, float(focused.get("height", 1080)) / scale)
+                    self._mon_size_cache = (w, h)
+                    self._mon_size_ts = now
+                    return self._mon_size_cache
             except Exception:
                 pass
         return 1920.0, 1080.0
+
+    @staticmethod
+    def get_active_window_info() -> tuple[str, str]:
+        """Return (class_lower, title) of the focused Hyprland window."""
+        if shutil.which("hyprctl"):
+            try:
+                out = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, timeout=1.0)
+                info = json.loads(out or "{}")
+                return str(info.get("class") or "").lower(), str(info.get("title") or "")
+            except Exception:
+                pass
+        return "", ""
 
     def move_norm(self, nx: float, ny: float) -> tuple[int, int]:
         """Move cursor to normalized 0..1000 screen coordinates (scale-independent)."""
@@ -124,7 +156,7 @@ class WaylandInputController:
         moved: tuple[int, int] | None = None
         if nx is not None and ny is not None:
             moved = self.move_norm(nx, ny)
-            time.sleep(0.05)
+            time.sleep(0.025)
 
         with self._lock:
             ui = self._ensure_device()
@@ -132,18 +164,18 @@ class WaylandInputController:
             for i in range(reps):
                 ui.write(e.EV_KEY, btn_code, 1)
                 ui.syn()
-                time.sleep(0.03)
+                time.sleep(0.018)
                 ui.write(e.EV_KEY, btn_code, 0)
                 ui.syn()
                 if i + 1 < reps:
-                    time.sleep(0.06)
+                    time.sleep(0.045)
         return moved
 
-    def drag_norm(self, x1: float, y1: float, x2: float, y2: float, steps: int = 16) -> None:
+    def drag_norm(self, x1: float, y1: float, x2: float, y2: float, steps: int = 12) -> None:
         from evdev import ecodes as e
 
         self.move_norm(x1, y1)
-        time.sleep(0.05)
+        time.sleep(0.025)
         with self._lock:
             ui = self._ensure_device()
             ui.write(e.EV_KEY, e.BTN_LEFT, 1)
@@ -157,7 +189,7 @@ class WaylandInputController:
                 ui.write(e.EV_ABS, e.ABS_X, ax)
                 ui.write(e.EV_ABS, e.ABS_Y, ay)
                 ui.syn()
-                time.sleep(0.015)
+                time.sleep(0.010)
             ui.write(e.EV_KEY, e.BTN_LEFT, 0)
             ui.syn()
 
@@ -171,7 +203,7 @@ class WaylandInputController:
             for _ in range(count):
                 ui.write(e.EV_REL, e.REL_WHEEL, direction)
                 ui.syn()
-                time.sleep(0.025)
+                time.sleep(0.015)
 
     def press_keys(self, keys: list[str]) -> bool:
         from evdev import ecodes as e
@@ -184,33 +216,40 @@ class WaylandInputController:
             for c in codes:
                 ui.write(e.EV_KEY, c, 1)
             ui.syn()
-            time.sleep(0.035)
+            time.sleep(0.022)
             for c in reversed(codes):
                 ui.write(e.EV_KEY, c, 0)
             ui.syn()
             return True
 
     def paste_text(self, text: str, *, press_enter: bool = False, clear_first: bool = False) -> tuple[bool, str]:
-        """Layout-independent Unicode/Cyrillic text input via wl-copy + uinput Ctrl+V."""
+        """Layout-independent Unicode/Cyrillic text input (terminal-aware Ctrl+Shift+V vs Ctrl+V)."""
+        win_cls, _ = self.get_active_window_info()
+        is_terminal = win_cls in _TERMINAL_CLASSES
+
         if clear_first:
-            self.press_keys(["ctrl", "a"])
-            time.sleep(0.04)
-            self.press_keys(["backspace"])
-            time.sleep(0.04)
+            if is_terminal:
+                self.press_keys(["ctrl", "u"])
+            else:
+                self.press_keys(["ctrl", "a"])
+                time.sleep(0.025)
+                self.press_keys(["backspace"])
+            time.sleep(0.025)
 
         if shutil.which("wl-copy"):
-            subprocess.run(["wl-copy"], input=text, text=True, check=False, timeout=3.0)
-            time.sleep(0.06)
-            if self.press_keys(["ctrl", "v"]):
+            subprocess.run(["wl-copy", "--type", "text/plain"], input=text, text=True, check=False, timeout=2.0)
+            time.sleep(0.035)
+            paste_combo = ["ctrl", "shift", "v"] if is_terminal else ["ctrl", "v"]
+            if self.press_keys(paste_combo):
                 if press_enter:
-                    time.sleep(0.08)
+                    time.sleep(0.045)
                     self.press_keys(["enter"])
                 return True, f"Текст введён ({len(text)} симв.)."
 
         if shutil.which("wtype"):
             subprocess.run(["wtype", text], check=False, timeout=5.0)
             if press_enter:
-                time.sleep(0.06)
+                time.sleep(0.035)
                 self.press_keys(["enter"])
             return True, f"Текст напечатан ({len(text)} симв.)."
 

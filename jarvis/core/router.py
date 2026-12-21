@@ -37,13 +37,30 @@ _COMPLEX_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
-_FILLER_PREFIX = re.compile(r"^(?:пожалуйста|можешь|давай|ну-ка|быстро|сейчас)\s+", re.IGNORECASE)
-_FILLER_SUFFIX = re.compile(r"\s+(?:пожалуйста|сейчас|быстро|мне)$", re.IGNORECASE)
+_FILLER_PREFIX = re.compile(
+    r"^(?:(?:сэр|эй|слушай|окей|ок|пожалуйста|можешь|давай|ну-ка|быстро|сейчас|быстренько)[,\s]+)+",
+    re.IGNORECASE,
+)
+_FILLER_SUFFIX = re.compile(
+    r"(?:[,\s]+(?:пожалуйста|сейчас|быстро|быстренько|мне|сэр))+$",
+    re.IGNORECASE,
+)
 
 _KEY_MAP = {
-    "энтер": "enter", "enter": "enter", "эскейп": "escape", "escape": "escape",
-    "пробел": "space", "таб": "tab", "скопируй": "ctrl+c", "вставь": "ctrl+v",
-    "отмени действие": "ctrl+z", "переключи окно": "alt+tab",
+    "энтер": "enter", "enter": "enter", "ввод": "enter",
+    "эскейп": "escape", "escape": "escape", "отмена клавишей": "escape",
+    "пробел": "space", "space": "space",
+    "таб": "tab", "tab": "tab",
+    "бэкспейс": "backspace", "backspace": "backspace", "удали символ": "backspace",
+    "вниз": "down", "вверх": "up", "влево": "left", "вправо": "right",
+    "скопируй": "ctrl+c", "копировать": "ctrl+c",
+    "вставь": "ctrl+v", "вставить": "ctrl+v",
+    "выдели всё": "ctrl+a", "выдели все": "ctrl+a", "выделить всё": "ctrl+a", "выделить все": "ctrl+a",
+    "отмени действие": "ctrl+z", "отмени": "ctrl+z",
+    "повтори действие": "ctrl+shift+z",
+    "сохрани": "ctrl+s", "сохранить": "ctrl+s",
+    "закрой вкладку": "ctrl+w", "новая вкладка": "ctrl+t",
+    "переключи окно": "alt+tab", "следующее окно": "alt+tab",
 }
 
 _MONTHS_RU = (
@@ -119,16 +136,20 @@ class CommandRouter:
             )
 
         # 3. Volume (PipeWire wpctl)
-        if re.fullmatch(r"(сделай\s+)?(погромче|громче|прибавь\s+(звук|громкость))", lower):
-            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_up", fast_tool="set_volume", fast_args={"action": "up", "level": 12})
-        if re.fullmatch(r"(сделай\s+)?(потише|тише|убавь\s+(звук|громкость))", lower):
-            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_down", fast_tool="set_volume", fast_args={"action": "down", "level": 12})
-        m_vol = re.fullmatch(r"(поставь\s+|установи\s+)?громкость\s+(на\s+)?(\d{1,3})\s*%?", lower)
+        m_vol_up = re.fullmatch(r"(?:сделай\s+)?(?:погромче|громче|прибавь\s+(?:звук|громкость)|увеличь\s+громкость)(?:\s+на\s+(\d{1,3})\s*%?)?", lower)
+        if m_vol_up:
+            step = int(m_vol_up.group(1)) if m_vol_up.group(1) else 12
+            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_up", fast_tool="set_volume", fast_args={"action": "up", "level": step})
+        m_vol_dn = re.fullmatch(r"(?:сделай\s+)?(?:потише|тише|убавь\s+(?:звук|громкость)|уменьши\s+громкость)(?:\s+на\s+(\d{1,3})\s*%?)?", lower)
+        if m_vol_dn:
+            step = int(m_vol_dn.group(1)) if m_vol_dn.group(1) else 12
+            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_down", fast_tool="set_volume", fast_args={"action": "down", "level": step})
+        m_vol = re.fullmatch(r"(?:поставь\s+|установи\s+|сделай\s+)?(?:громкость|звук)\s+(?:на\s+)?(\d{1,3})\s*%?", lower)
         if m_vol:
-            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_set", fast_tool="set_volume", fast_args={"action": "set", "level": int(m_vol.group(3))})
-        if re.fullmatch(r"(выключи|убери|отключи)\s+звук|без\s+звука|mute", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_vol_set", fast_tool="set_volume", fast_args={"action": "set", "level": int(m_vol.group(1))})
+        if re.fullmatch(r"(?:выключи|убери|отключи|заглуши)\s+звук|без\s+звука|mute|мьют", lower):
             return RouteDecision(tier="T0_INSTANT", reason="fast_mute", fast_tool="set_volume", fast_args={"action": "mute"})
-        if re.fullmatch(r"включи\s+звук|unmute", lower):
+        if re.fullmatch(r"(?:включи|верни|разглуши)\s+звук|unmute", lower):
             return RouteDecision(tier="T0_INSTANT", reason="fast_unmute", fast_tool="set_volume", fast_args={"action": "unmute"})
 
         # 4. Media (MPRIS playerctl)
@@ -146,6 +167,35 @@ class CommandRouter:
             return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_dn", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": -5}, fast_reply=f"Прокрутил вниз{self.sir_suffix}")
         if re.fullmatch(r"(прокрути|листай|скролль?)\s+вверх", lower):
             return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_up", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": 5}, fast_reply=f"Прокрутил вверх{self.sir_suffix}")
+
+        # 5.5 Direct text typing & key press (skip LLM completely!)
+        m_type = re.match(r"^(?:напечатай|введи|вбей)\s+(?:текст\s+)?(.+)$", cleaned, flags=re.IGNORECASE)
+        if m_type and not re.match(r"^(?:в|на)\s+", m_type.group(1).strip(), flags=re.IGNORECASE):
+            payload = m_type.group(1).strip().strip("«»\"'")
+            press_enter = False
+            if re.search(r"\s+(?:и\s+нажми\s+энтер|и\s+отправь|и\s+enter)[.!?]*$", payload, flags=re.IGNORECASE):
+                payload = re.sub(r"\s+(?:и\s+нажми\s+энтер|и\s+отправь|и\s+enter)[.!?]*$", "", payload, flags=re.IGNORECASE).strip()
+                press_enter = True
+            if payload:
+                return RouteDecision(
+                    tier="T0_INSTANT",
+                    reason="fast_type_text",
+                    fast_tool="type_text",
+                    fast_args={"text": payload, "press_enter": press_enter},
+                    fast_reply=f"Готово{self.sir_suffix}",
+                )
+
+        m_press = re.fullmatch(r"(?:нажми|жми|кликни)\s+(?:клавишу\s+|кнопку\s+)?(.+)", lower)
+        if m_press:
+            key_name = m_press.group(1).strip()
+            if key_name in _KEY_MAP:
+                return RouteDecision(
+                    tier="T0_INSTANT",
+                    reason="fast_key_named",
+                    fast_tool="press_hotkey",
+                    fast_args={"keys": _KEY_MAP[key_name]},
+                    fast_reply=f"Да{self.sir_suffix}",
+                )
 
         # 6. Focus window / save note / search / open site or app
         m_win = re.match(r"^(?:переключи(?:сь)?\s+на\s+окно|открой\s+окно|активируй\s+окно)\s+(.+)$", lower)

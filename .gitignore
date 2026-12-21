@@ -29,3 +29,5 @@ models/
 *.ogg
 *.png
 !assets/*.png
+*.bak
+assets/jarvis_voice_pack/

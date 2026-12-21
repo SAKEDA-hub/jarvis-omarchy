@@ -80,10 +80,18 @@ class JarvisSTT:
     def __init__(self, config: STTConfig, groq_api_key: str | None = None) -> None:
         self.config = config
         self._groq_api_key = groq_api_key
+        self._groq_client: Any = None
         self._model: Any = None
         self._model_lock = threading.Lock()
         self._running = False
         self._muted = False
+
+    def _get_groq_client(self) -> Any:
+        if self._groq_client is None and self._groq_api_key:
+            from groq import Groq
+
+            self._groq_client = Groq(api_key=self._groq_api_key, timeout=8.0)
+        return self._groq_client
 
     @property
     def is_muted(self) -> bool:
@@ -120,7 +128,7 @@ class JarvisSTT:
                     self.config.model,
                     device=device,
                     compute_type=compute_type,
-                    cpu_threads=max(2, min(6, (os.cpu_count() or 4) // 2)),
+                    cpu_threads=max(2, min(8, os.cpu_count() or 4)),
                 )
                 log.info(
                     "faster-whisper '%s' loaded on %s (%s) in %.0fms",
@@ -137,8 +145,6 @@ class JarvisSTT:
         # Zero-RAM cloud option: Groq whisper-large-v3-turbo (~180–250ms, 0 MB local VRAM/RAM)
         if self.config.backend == "groq" and self._groq_api_key:
             try:
-                from groq import Groq
-
                 pcm16 = np.clip(audio_f32 * 32767.0, -32768, 32767).astype(np.int16)
                 buf = io.BytesIO()
                 with wave.open(buf, "wb") as wf:
@@ -147,12 +153,13 @@ class JarvisSTT:
                     wf.setframerate(SAMPLE_RATE)
                     wf.writeframes(pcm16.tobytes())
                 buf.seek(0)
-                client = Groq(api_key=self._groq_api_key, timeout=10.0)
+                client = self._get_groq_client()
                 resp = client.audio.transcriptions.create(
                     file=("speech.wav", buf.read()),
                     model="whisper-large-v3-turbo",
                     language=self.config.language,
                     prompt=self.INITIAL_PROMPT,
+                    temperature=0.0,
                     response_format="text",
                 )
                 text = str(resp).strip()
@@ -317,11 +324,22 @@ class JarvisSTT:
                         recorded.clear()
                         if audio_arr.size < int(SAMPLE_RATE * 0.28):
                             continue
+                        # Skip very quiet ambient noise bursts so STT isn't wasted on silence/clicks
+                        if float(np.sqrt(np.mean(audio_arr * audio_arr))) < 0.012:
+                            continue
 
                         if on_speech_end:
                             on_speech_end()
                         try:
                             text, stt_ms = self._transcribe_array_sync(audio_arr)
+                            low_txt = text.lower().strip(" .!,?")
+                            if low_txt in {
+                                "субтитры сделал dimatorzok",
+                                "субтитры добавил dimatorzok",
+                                "спасибо за просмотр",
+                                "продолжение следует",
+                            }:
+                                continue
                             if text and self._running and not self._muted:
                                 on_transcription(text, stt_ms)
                         except Exception as exc:

@@ -19,24 +19,54 @@ from tools.base import ToolContext, ToolResult, tool
 
 log = logging.getLogger("jarvis.tools.screen")
 
+# Cache detected hyprctl dispatch mode ("lua" | "legacy") to avoid failed subprocess probes on every call
+_HYPRCTL_MODE: str | None = None
+_MAX_SCREENSHOTS_KEEP = 20
 
-def _capture_wayland_screenshot_sync(output_dir: Path) -> tuple[Path, int, int]:
+
+def _prune_old_screenshots(output_dir: Path, keep: int = _MAX_SCREENSHOTS_KEEP) -> None:
+    try:
+        files = sorted(output_dir.glob("screen_*.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[keep:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _capture_wayland_screenshot_sync(output_dir: Path, *, for_vision: bool = False) -> tuple[Path, int, int]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / f"screen_{int(time.time() * 1000)}.png"
+    stamp = int(time.time() * 1000)
+    raw_path = output_dir / f"screen_{stamp}.png"
 
+    captured = False
     if shutil.which("grim"):
-        proc = subprocess.run(["grim", str(path)], capture_output=True, text=True, timeout=6)
-        if proc.returncode == 0 and path.exists():
-            with Image.open(path) as im:
-                return path, im.width, im.height
+        proc = subprocess.run(["grim", str(raw_path)], capture_output=True, text=True, timeout=6)
+        captured = proc.returncode == 0 and raw_path.exists()
+    elif shutil.which("scrot"):
+        proc = subprocess.run(["scrot", str(raw_path)], capture_output=True, text=True, timeout=6)
+        captured = proc.returncode == 0 and raw_path.exists()
+    else:
+        raise RuntimeError("Не найден grim (Wayland) или scrot. Установите: sudo pacman -S grim")
 
-    if shutil.which("scrot"):
-        proc = subprocess.run(["scrot", str(path)], capture_output=True, text=True, timeout=6)
-        if proc.returncode == 0 and path.exists():
-            with Image.open(path) as im:
-                return path, im.width, im.height
+    if not captured:
+        raise RuntimeError("Не удалось сделать скриншот экрана.")
 
-    raise RuntimeError("Не найден grim (Wayland) или scrot. Установите: sudo pacman -S grim")
+    with Image.open(raw_path) as im:
+        w, h = im.width, im.height
+        if for_vision:
+            # Resize & compress to JPEG for ~10x faster Vision upload while keeping sharp UI legibility
+            max_dim = 1280
+            if max(w, h) > max_dim:
+                scale = max_dim / float(max(w, h))
+                im = im.resize((int(round(w * scale)), int(round(h * scale))), Image.Resampling.LANCZOS)
+            jpg_path = output_dir / f"screen_{stamp}.jpg"
+            im.convert("RGB").save(jpg_path, format="JPEG", quality=82, optimize=False)
+            raw_path.unlink(missing_ok=True)
+            _prune_old_screenshots(output_dir)
+            return jpg_path, w, h
+
+    _prune_old_screenshots(output_dir)
+    return raw_path, w, h
 
 
 async def _prepare_screen_for_gui(ctx: ToolContext) -> None:
@@ -44,7 +74,7 @@ async def _prepare_screen_for_gui(ctx: ToolContext) -> None:
     if ctx.on_before_gui_action is not None:
         try:
             ctx.on_before_gui_action()
-            await asyncio.sleep(0.22)
+            await asyncio.sleep(0.10)
         except Exception:
             pass
 
@@ -56,12 +86,16 @@ async def _locate_visual_target(ctx: ToolContext, target_description: str) -> tu
 
     await _prepare_screen_for_gui(ctx)
     out_dir = ctx.settings.resolve_path("data/screenshots")
-    path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir)
+    path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir, for_vision=True)
+    win_cls, win_title = await asyncio.to_thread(input_ctl.get_active_window_info)
+    ctx_hint = f"Активное окно: {win_cls} — {win_title}.\n" if (win_cls or win_title) else ""
 
     prompt = (
+        f"{ctx_hint}"
         f'Найди на этом скриншоте UI-элемент: "{target_description}".\n'
-        "Определи точный центр элемента в нормализованных координатах от 0 до 1000 "
-        "(x=0 левый край, x=1000 правый край; y=0 верхний край, y=1000 нижний край).\n"
+        "Выдели плотную рамку box_2d [ymin, xmin, ymax, xmax] ТОЛЬКО вокруг самого кликабельного элемента "
+        "(кнопки, иконки, текста, строки поля ввода), а не всего родительского блока. "
+        "Координаты нормализованы от 0 до 1000 (x=0 слева, x=1000 справа; y=0 сверху, y=1000 снизу).\n"
         "Верни ТОЛЬКО валидный JSON без markdown:\n"
         '{"found": true, "x": 500, "y": 300, "box_2d": [ymin, xmin, ymax, xmax], "label": "название"}\n'
         'Если элемент не виден на экране: {"found": false, "reason": "что видно вместо него"}.'
@@ -128,7 +162,7 @@ async def analyze_screen(ctx: ToolContext, question: str = "Что сейчас 
         return ToolResult(ok=False, message="Для Vision-анализа нужен GEMINI_API_KEY в .env.")
     await _prepare_screen_for_gui(ctx)
     out_dir = ctx.settings.resolve_path("data/screenshots")
-    path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir)
+    path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir, for_vision=True)
     answer = await ctx.llm.analyze_image(
         path,
         prompt=f"Ты — Джарвис. Коротко и точно ответь на русском по этому скриншоту экрана: {question}",
@@ -197,7 +231,7 @@ async def click_and_type(
 
     def _click_and_paste() -> tuple[bool, str]:
         pos = input_ctl.click_norm(nx, ny, button="left", double=False)
-        time.sleep(0.12)
+        time.sleep(0.06)
         pasted, msg = input_ctl.paste_text(text, press_enter=press_enter, clear_first=clear_first)
         if not pasted:
             return False, msg
@@ -362,23 +396,35 @@ async def focus_window(ctx: ToolContext, title: str = "") -> ToolResult:
             t = (c.get("title") or "").lower()
             cls = (c.get("class") or "").lower()
             if needle in t or needle in cls:
+                global _HYPRCTL_MODE
                 addr = c.get("address")
                 ws_id = c.get("workspace", {}).get("id")
-                if ws_id is not None:
-                    subprocess.run(
-                        ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {int(ws_id)} }})"],
-                        capture_output=True,
-                        check=False,
-                    )
-                if addr:
-                    r = subprocess.run(
-                        ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if r.returncode != 0:
+                if _HYPRCTL_MODE == "legacy":
+                    if ws_id is not None:
+                        subprocess.run(["hyprctl", "dispatch", "workspace", str(int(ws_id))], capture_output=True, check=False)
+                    if addr:
                         subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], capture_output=True, check=False)
-                    return True, f"Активировано окно «{c.get('title') or c.get('class')}».", None
+                else:
+                    if ws_id is not None:
+                        subprocess.run(
+                            ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {int(ws_id)} }})"],
+                            capture_output=True,
+                            check=False,
+                        )
+                    if addr:
+                        r = subprocess.run(
+                            ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
+                            capture_output=True,
+                            check=False,
+                        )
+                        if r.returncode != 0:
+                            _HYPRCTL_MODE = "legacy"
+                            if ws_id is not None:
+                                subprocess.run(["hyprctl", "dispatch", "workspace", str(int(ws_id))], capture_output=True, check=False)
+                            subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], capture_output=True, check=False)
+                        else:
+                            _HYPRCTL_MODE = "lua"
+                return True, f"Активировано окно «{c.get('title') or c.get('class')}».", None
         return False, f"Окно «{title}» не найдено.", None
 
     ok, msg, data = await asyncio.to_thread(_run)

@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import subprocess
+import time
 import urllib.parse
 from typing import Any
 
+from jarvis.core.uinput_ctl import input_ctl
 from tools.base import ToolContext, ToolResult, tool
 
 log = logging.getLogger("jarvis.tools.browser")
+
+_BROWSER_CLASSES = (
+    "chromium",
+    "google-chrome",
+    "chrome",
+    "brave-browser",
+    "brave",
+    "firefox",
+    "librewolf",
+    "zen",
+    "vivaldi",
+    "opera",
+    "microsoft-edge",
+)
 
 SITE_SHORTCUTS: dict[str, str] = {
     "youtube": "https://www.youtube.com",
@@ -98,6 +115,52 @@ class BrowserManager:
         self._page.set_default_timeout(cfg.default_timeout_ms)
         return self._page
 
+    def _find_reusable_page(self, target_url: str) -> Any | None:
+        """Prefer an already-open tab on the same host, or a blank/newtab tab, to avoid tab clutter."""
+        if self._context is None:
+            return None
+        pages = [p for p in self._context.pages if not p.is_closed()]
+        if not pages:
+            return None
+        target_host = urllib.parse.urlparse(target_url).netloc.lower().removeprefix("www.")
+        if target_host:
+            for p in pages:
+                p_host = urllib.parse.urlparse(p.url or "").netloc.lower().removeprefix("www.")
+                if p_host == target_host:
+                    return p
+        for p in pages:
+            u = (p.url or "").lower()
+            if not u or u in ("about:blank", "chrome://newtab/", "brave://newtab/") or u.startswith("chrome://new-tab"):
+                return p
+        return None
+
+    async def try_attach_cdp(self, ctx: ToolContext) -> bool:
+        """Quickly check if user's browser exposes CDP without spawning a separate Chromium profile."""
+        if self._is_cdp and self._context is not None:
+            return True
+        cfg = ctx.settings.browser
+        if not cfg.cdp_url:
+            return False
+        try:
+            from playwright.async_api import async_playwright
+
+            if self._pw is None:
+                self._pw = await async_playwright().start()
+            self._browser = await self._pw.chromium.connect_over_cdp(cfg.cdp_url, timeout=600)
+            self._is_cdp = True
+            self._context = (
+                self._browser.contexts[0]
+                if self._browser.contexts
+                else await self._browser.new_context()
+            )
+            pages = self._context.pages
+            self._page = pages[-1] if pages else None
+            log.info("Attached to active Omarchy browser via CDP (%s)", cfg.cdp_url)
+            return True
+        except Exception:
+            self._is_cdp = False
+            return False
+
     async def close(self) -> None:
         try:
             if self._context and not self._is_cdp:
@@ -126,8 +189,80 @@ def _normalize_url(raw: str) -> str:
     return f"https://www.google.com/search?q={urllib.parse.quote_plus(cleaned)}"
 
 
-def _open_url_in_system_browser(url: str) -> bool:
-    """Open URL instantaneously (~20ms) in the user's real Omarchy browser session."""
+def _find_open_browser_window() -> dict[str, Any] | None:
+    """Return an already-open Hyprland browser window client dict, or None."""
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        proc = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2.0)
+        if proc.returncode != 0:
+            return None
+        clients = json.loads(proc.stdout or "[]")
+        # Prefer focused browser window first, then most recently used
+        focused = [c for c in clients if c.get("focusHistoryID", 99) == 0]
+        ordered = focused + [c for c in clients if c not in focused]
+        for c in ordered:
+            cls = str(c.get("class") or "").lower()
+            if any(b in cls for b in _BROWSER_CLASSES):
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def _focus_hyprland_client(client: dict[str, Any]) -> bool:
+    addr = client.get("address")
+    if not addr or not shutil.which("hyprctl"):
+        return False
+    ws_id = client.get("workspace", {}).get("id")
+    if ws_id is not None:
+        r_ws = subprocess.run(
+            ["hyprctl", "dispatch", "workspace", str(int(ws_id))],
+            capture_output=True,
+            check=False,
+        )
+        if r_ws.returncode != 0:
+            subprocess.run(
+                ["hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {int(ws_id)} }})"],
+                capture_output=True,
+                check=False,
+            )
+    r = subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], capture_output=True, check=False)
+    if r.returncode != 0:
+        r = subprocess.run(
+            ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
+            capture_output=True,
+            check=False,
+        )
+    return r.returncode == 0
+
+
+def _navigate_in_open_browser(url: str, *, new_tab: bool = False) -> bool:
+    """Reuse an already-open browser window via focus + Ctrl+L (or Ctrl+T only if requested). Zero extra windows."""
+    client = _find_open_browser_window()
+    if client is None:
+        return False
+    if not _focus_hyprland_client(client):
+        return False
+    time.sleep(0.08)
+    try:
+        if new_tab:
+            input_ctl.press_keys(["ctrl", "t"])
+            time.sleep(0.08)
+        else:
+            input_ctl.press_keys(["ctrl", "l"])
+            time.sleep(0.05)
+        ok, _ = input_ctl.paste_text(url, press_enter=True, clear_first=False)
+        return ok
+    except Exception as exc:
+        log.debug("Direct open-browser navigation failed: %s", exc)
+        return False
+
+
+def _open_url_in_system_browser(url: str, *, new_tab: bool = False) -> bool:
+    """Reuse existing browser window first; only call xdg-open if no browser is running at all."""
+    if _navigate_in_open_browser(url, new_tab=new_tab):
+        return True
     cmd = f"xdg-open '{url}'"
     if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         rc = subprocess.run(["hyprctl", "dispatch", "exec", cmd], capture_output=True, timeout=3.0).returncode
@@ -146,12 +281,12 @@ def _open_url_in_system_browser(url: str) -> bool:
 
 @tool(
     name="browser_open_url",
-    description="Открыть любой сайт или URL в Chromium/браузере Omarchy.",
+    description="Открыть сайт или URL прямо в уже открытом браузере (переиспользуя текущую или совпадающую вкладку, без лишних окон).",
     parameters={
         "type": "object",
         "properties": {
             "url": {"type": "string", "description": "URL или название сайта"},
-            "new_tab": {"type": "boolean"},
+            "new_tab": {"type": "boolean", "description": "Открыть в новой вкладке (только если пользователь явно попросил)"},
         },
         "required": ["url"],
     },
@@ -159,13 +294,28 @@ def _open_url_in_system_browser(url: str) -> bool:
 )
 async def browser_open_url(ctx: ToolContext, url: str, new_tab: bool = False) -> ToolResult:
     target = _normalize_url(url)
-    # Use instant native browser launch (~20ms) unless an interactive Playwright session is already active
-    if _browser._page is None and _open_url_in_system_browser(target):
+
+    # 1. If attached to user's browser via CDP (or can attach fast), reuse matching/blank tab
+    if _browser._page is not None or await _browser.try_attach_cdp(ctx):
+        existing = _browser._find_reusable_page(target) if not new_tab else None
+        if existing is not None:
+            page = existing
+            _browser._page = page
+        elif new_tab and _browser._context is not None:
+            page = await _browser._context.new_page()
+            _browser._page = page
+        else:
+            page = await _browser.ensure_page(ctx)
+        await page.goto(target, wait_until="domcontentloaded")
+        await page.bring_to_front()
+        return ToolResult(ok=True, message=f"Открыто: {await page.title() or target}")
+
+    # 2. No CDP: drive already-open Hyprland browser window directly via Ctrl+L (only launch xdg-open if none exists)
+    if _open_url_in_system_browser(target, new_tab=new_tab):
         return ToolResult(ok=True, message=f"Открываю {url}.", spoken_hint=f"Открываю {url}.")
+
+    # 3. Last resort: launch Playwright browser
     page = await _browser.ensure_page(ctx)
-    if new_tab:
-        page = await _browser._context.new_page()
-        _browser._page = page
     await page.goto(target, wait_until="domcontentloaded")
     await page.bring_to_front()
     return ToolResult(ok=True, message=f"Открыто: {await page.title() or target}")
@@ -173,7 +323,7 @@ async def browser_open_url(ctx: ToolContext, url: str, new_tab: bool = False) ->
 
 @tool(
     name="browser_search",
-    description="Поиск в браузере через Google, YouTube, Яндекс, Википедию или GitHub.",
+    description="Поиск в уже открытом браузере (Google, YouTube, Яндекс, Википедия или GitHub) без открытия лишних окон/вкладок.",
     parameters={
         "type": "object",
         "properties": {
@@ -194,8 +344,17 @@ async def browser_search(ctx: ToolContext, query: str, engine: str = "google") -
         "github": f"https://github.com/search?q={q}",
     }
     target = templates.get(engine.lower(), templates["google"])
-    if _browser._page is None and _open_url_in_system_browser(target):
+
+    if _browser._page is not None or await _browser.try_attach_cdp(ctx):
+        page = _browser._find_reusable_page(target) or await _browser.ensure_page(ctx)
+        _browser._page = page
+        await page.goto(target, wait_until="domcontentloaded")
+        await page.bring_to_front()
+        return ToolResult(ok=True, message=f"Выполнен поиск «{query}» в {engine}.")
+
+    if _open_url_in_system_browser(target, new_tab=False):
         return ToolResult(ok=True, message=f"Ищу «{query}» в {engine}.", spoken_hint=f"Ищу {query}.")
+
     page = await _browser.ensure_page(ctx)
     await page.goto(target, wait_until="domcontentloaded")
     await page.bring_to_front()
@@ -328,6 +487,21 @@ async def browser_tabs(ctx: ToolContext, action: str, index: int | None = None) 
     category="browser",
 )
 async def browser_media(ctx: ToolContext, action: str) -> ToolResult:
+    # If no Playwright/CDP tab is attached, control the already-open browser via hotkeys (don't spawn a new Chromium!)
+    if _browser._page is None and not await _browser.try_attach_cdp(ctx):
+        hotkey_map = {
+            "play_pause": ["k"],
+            "mute": ["m"],
+            "fullscreen": ["f"],
+            "skip_forward": ["l"],
+            "skip_back": ["j"],
+        }
+        client = _find_open_browser_window()
+        if client is not None and action in hotkey_map and _focus_hyprland_client(client):
+            time.sleep(0.06)
+            input_ctl.press_keys(hotkey_map[action])
+            return ToolResult(ok=True, message="Выполнено.")
+
     page = await _browser.ensure_page(ctx)
     await page.bring_to_front()
     if action == "play_first_video":
