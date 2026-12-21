@@ -25,7 +25,9 @@
 - **Голос и активация по слову «Джарвис»:**
   - Локальный `Silero ONNX VAD` + `faster-whisper` (без PyTorch), офлайн русский голос **Piper ONNX**, звуковой пакет Джарвиса из фильмов и опциональный **Telegram-мост**.
 
-Подробная документация по связке PhoneBox, подключению Qwen 4 и настройке нескольких ПК: **[docs/PHONEBOX_AND_MESH.md](docs/PHONEBOX_AND_MESH.md)**.
+Подробная документация:
+- **[docs/PHONEBOX_AND_MESH.md](docs/PHONEBOX_AND_MESH.md)** — руководство по PhoneBox, локальному Qwen 4 и Multi-Device Mesh.
+- **[docs/AI_SYSTEM_BLUEPRINT.md](docs/AI_SYSTEM_BLUEPRINT.md)** — полный системный конфиг и чертёж всей экосистемы для AI-агента при настройке будущего ПК на Omarchy Linux.
 
 ---
 

@@ -17,6 +17,8 @@
     --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  button, input, select { touch-action: manipulation; }
+  button:active { transform: scale(.96); opacity: .86; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
     background:
@@ -219,12 +221,13 @@
     display: inline-flex; align-items: center; gap: 6px;
     font-family: var(--mono); font-size: 10px; font-weight: 700;
     letter-spacing: .16em; text-transform: uppercase;
-    padding: 7px 14px; cursor: pointer;
+    padding: 8px 14px; min-height: 36px; cursor: pointer;
     color: var(--ice);
     background: linear-gradient(180deg, rgba(var(--accent-rgb),.14), rgba(var(--bg-rgb),.84));
     border: 1px solid rgba(var(--accent-rgb),.44);
-    clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-    transition: background .18s, border-color .18s;
+    border-radius: 5px;
+    user-select: none; -webkit-user-select: none;
+    transition: background .15s, border-color .15s, transform .1s;
   }
   .plaque svg { width: 12px; height: 12px; stroke: var(--accent); fill: none; stroke-width: 1.8; flex-shrink: 0; }
   .plaque.primary {
@@ -274,10 +277,11 @@
   .drawer-actions { display: flex; gap: 6px; align-items: center; }
 
   .btn-mini {
-    font-family: var(--mono); font-size: 9px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
-    padding: 5px 9px; cursor: pointer;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
+    padding: 6px 10px; min-height: 30px; cursor: pointer; border-radius: 4px;
     color: var(--ice); background: rgba(var(--accent-rgb),.12);
     border: 1px solid rgba(var(--accent-rgb),.42);
+    user-select: none; -webkit-user-select: none;
   }
   .btn-mini.on { border-color: var(--accent); background: rgba(var(--accent-rgb),.28); }
   .btn-mini.danger { border-color: rgba(255,90,90,.55); color: #ffb4b4; background: rgba(140,20,25,.28); }
@@ -774,6 +778,8 @@
   let currentConfirmId = null;
   let pollTimer = null;
   let lastRenderSig = '';
+  let lastNodesSig = '';
+  let lastProvidersSig = '';
   let lastPlayedId = null;
   let lastAudioId = null;
   let lastSeenMsgId = null;
@@ -895,7 +901,7 @@
       reactorHint.textContent = 'ОБРАБОТКА';
     } else {
       statusText.textContent = 'НА СВЯЗИ';
-      reactorHint.textContent = lastAudioId ? 'ПОВТОРИТЬ ОТВЕТ' : 'ГОТОВ';
+      reactorHint.textContent = lastAudioId ? 'ПОВТОРИТЬ ОТВЕТ' : 'ОТКРЫТЬ ЧАТ';
     }
   }
 
@@ -908,7 +914,7 @@
     player.play().catch(() => {});
   }
 
-  // Tap spinning Arc Reactor: stop speaking or replay last phone voice answer (completely independent from laptop mic)
+  // Tap spinning Arc Reactor: stop speaking, replay last phone answer, or open chat drawer (100% independent from laptop mic)
   reactorTap.addEventListener('click', () => {
     if (isSpeaking) {
       try { player.pause(); player.currentTime = 0; } catch (_) {}
@@ -916,19 +922,35 @@
       updateOrbVisuals(false, '');
       return;
     }
-    if (lastAudioId) playMsgAudio(lastAudioId);
+    if (lastAudioId) {
+      playMsgAudio(lastAudioId);
+    } else {
+      setDrawer('chat');
+    }
   });
 
   async function api(path, opts = {}) {
+    const timeoutMs = opts.timeoutMs || 12000;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
     const headers = Object.assign(
       { 'Authorization': 'Bearer ' + TOKEN },
       opts.body ? { 'Content-Type': 'application/json' } : {},
       opts.headers || {}
     );
-    const res = await fetch(path, Object.assign({}, opts, { headers, cache: 'no-store' }));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-    return data;
+    try {
+      const fetchOpts = Object.assign({}, opts, { headers, cache: 'no-store', signal: ctl.signal });
+      delete fetchOpts.timeoutMs;
+      const res = await fetch(path, fetchOpts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw new Error('Таймаут соединения с Джарвисом');
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function setErr(msg) {
@@ -1150,16 +1172,24 @@
     }
     if (state.target_device) targetDevice = state.target_device;
     if (Array.isArray(state.nodes)) {
-      nodes = state.nodes;
-      renderNodes();
+      const nodesSig = JSON.stringify({ targetDevice, nodes: state.nodes });
+      if (nodesSig !== lastNodesSig) {
+        lastNodesSig = nodesSig;
+        nodes = state.nodes;
+        renderNodes();
+      }
     }
     if (state.llm) {
       llmBadge.textContent = (state.llm.badge || 'CLOUD').toUpperCase();
       llmDot.classList.toggle('local', state.llm.mode === 'local');
       activeProviderId = state.llm.active_provider_id || 'auto';
       if (Array.isArray(state.llm.providers)) {
-        providers = state.llm.providers;
-        renderProviders();
+        const provSig = JSON.stringify({ activeProviderId, providers: state.llm.providers });
+        if (provSig !== lastProvidersSig) {
+          lastProvidersSig = provSig;
+          providers = state.llm.providers;
+          renderProviders();
+        }
       }
     }
 
@@ -1252,7 +1282,7 @@
 
   async function poll() {
     try {
-      const state = await api('/api/state');
+      const state = await api('/api/state', { timeoutMs: 8000 });
       setErr('');
       render(state);
     } catch (e) {
@@ -1367,6 +1397,7 @@
     try {
       const r = await api('/api/providers/warmup', {
         method: 'POST',
+        timeoutMs: 45000,
         body: JSON.stringify({
           base_url: provUrl.value.trim(),
           model: provModel.value.trim(),
