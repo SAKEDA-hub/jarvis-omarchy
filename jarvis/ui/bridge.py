@@ -16,6 +16,12 @@ from PySide6.QtCore import QObject, Signal
 
 from jarvis.config import AIProviderConfig, Settings, load_settings, save_settings, upsert_env_secret
 from jarvis.core.engine import JarvisCore
+from jarvis.core.local_llm_setup import (
+    discover_local_llm_servers,
+    extract_host_from_url,
+    warmup_local_model,
+)
+from jarvis.core.mesh import MeshDiscoveryResponder, read_local_clipboard
 from jarvis.core.safety import PendingConfirmation
 from jarvis.core.theme_manager import (
     apply_unified_theme,
@@ -108,6 +114,9 @@ class JarvisDesktopBridge(QObject):
     llm_status_changed = Signal(dict)
     mesh_nodes_changed = Signal(list)
     qwen_test_result = Signal(bool, float, str)
+    qwen_autodiscover_result = Signal(list)
+    mesh_discover_result = Signal(list, dict)
+    mesh_action_status = Signal(str)
     show_hud_requested = Signal()
     hide_hud_requested = Signal()
     toggle_hud_requested = Signal()
@@ -138,6 +147,8 @@ class JarvisDesktopBridge(QObject):
         self._pipeline: VoicePipeline | None = None
         self._telegram: TelegramBridge | None = None
         self._island: IslandIPCBridge | None = None
+        self._discovery_responder: MeshDiscoveryResponder | None = None
+        self._heartbeat_task: asyncio.Task[Any] | None = None
         self._active_text_task: asyncio.Task[Any] | None = None
         self._active_text_tts: StreamingTTSSession | None = None
         self._wake_retract_handle: asyncio.TimerHandle | None = None
@@ -279,6 +290,10 @@ class JarvisDesktopBridge(QObject):
         self.llm_status_changed.emit(llm_st)
         nodes = await self._core.mesh.list_nodes(llm_status=llm_st, theme=self._current_theme)
         self.mesh_nodes_changed.emit(nodes)
+
+        self._discovery_responder = MeshDiscoveryResponder(self._core.settings)
+        await self._discovery_responder.start()
+        self._heartbeat_task = asyncio.create_task(self._mesh_heartbeat_loop())
 
         greeting = (
             f"Системы Omarchy в норме, {self._settings.assistant.user_title}."
@@ -591,6 +606,112 @@ class JarvisDesktopBridge(QObject):
 
     def test_local_llm(self, base_url: str) -> None:
         self.test_ai_provider(provider_id="qwen4_local", kind="openai_compatible", base_url=base_url)
+
+    def autodiscover_local_llm(self) -> None:
+        if self._core is None or self._loop is None or self._loop.is_closed():
+            return
+
+        async def _run() -> None:
+            if not self._core:
+                return
+            extra_hosts = [extract_host_from_url(p.url) for p in self._core.settings.node.peers if p.url]
+            try:
+                lan_nodes = await self._core.mesh.discover_lan_nodes(timeout_sec=0.8)
+                extra_hosts.extend(str(n["ip"]) for n in lan_nodes if n.get("ip"))
+            except Exception:
+                pass
+            servers = await discover_local_llm_servers(extra_hosts=extra_hosts)
+            self.qwen_autodiscover_result.emit(servers)
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def warmup_local_llm(self, base_url: str = "", model: str = "") -> None:
+        if self._core is None or self._loop is None or self._loop.is_closed():
+            return
+
+        async def _run() -> None:
+            if not self._core:
+                return
+            url = base_url.strip() or self._core.settings.effective_local_llm_url
+            mdl = model.strip() or self._core.settings.effective_local_llm_model
+            if not url:
+                self.qwen_test_result.emit(False, 0.0, "Укажите адрес локального Qwen")
+                return
+            ok, ms, detail = await warmup_local_model(url, mdl, api_key=self._core.settings.local_llm_api_key)
+            if ok:
+                self._core.llm.clear_provider_cooldown()
+            self.qwen_test_result.emit(ok, float(ms), detail)
+            self.llm_status_changed.emit(self._core.llm.get_status())
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def discover_mesh_nodes(self) -> None:
+        if self._core is None or self._loop is None or self._loop.is_closed():
+            return
+
+        async def _run() -> None:
+            if not self._core:
+                return
+            found = await self._core.mesh.discover_lan_nodes(timeout_sec=1.3)
+            pairing = self._core.mesh.get_pairing_info()
+            self.mesh_discover_result.emit(found, pairing)
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def sync_clipboard_with_peer(self, target: str, direction: str = "push") -> None:
+        if self._core is None or self._loop is None or self._loop.is_closed():
+            return
+
+        async def _run() -> None:
+            if not self._core:
+                return
+            if not target or target in ("local", "all", self._core.settings.node.id.lower()):
+                self.mesh_action_status.emit("Выберите удалённый узел в списке выше.")
+                return
+            if direction == "pull":
+                res = await self._core.mesh.pull_clipboard(target, write_local=True)
+                if res.get("ok"):
+                    self.mesh_action_status.emit(
+                        f"Буфер получен с {res.get('node_name', target)} ({res.get('length', 0)} симв.)."
+                    )
+                else:
+                    self.mesh_action_status.emit(f"Ошибка буфера: {res.get('error', 'неизвестно')}")
+            else:
+                text = await asyncio.to_thread(read_local_clipboard)
+                if not text:
+                    self.mesh_action_status.emit("Локальный буфер обмена пуст.")
+                    return
+                res = await self._core.mesh.push_clipboard(target, text)
+                if res.get("ok"):
+                    self.mesh_action_status.emit(
+                        f"Буфер отправлен на {res.get('node_name', target)} ({res.get('length', 0)} симв.)."
+                    )
+                else:
+                    self.mesh_action_status.emit(f"Ошибка буфера: {res.get('error', 'неизвестно')}")
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    async def _mesh_heartbeat_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(20.0)
+                if self._core is None:
+                    continue
+                if self._discovery_responder is not None:
+                    self._discovery_responder.reload_settings(self._core.settings)
+                res = await self._core.mesh.heartbeat_tick(
+                    llm_client=self._core.llm,
+                    theme=self._current_theme,
+                )
+                if res.get("came_online") or res.get("went_offline"):
+                    llm_st = self._core.llm.get_status()
+                    self.llm_status_changed.emit(llm_st)
+                    nodes = await self._core.mesh.list_nodes(llm_status=llm_st, theme=self._current_theme)
+                    self.mesh_nodes_changed.emit(nodes)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.debug("Desktop mesh heartbeat tick skipped: %s", exc)
 
     def refresh_mesh_nodes(self) -> None:
         if self._core is None or self._loop is None or self._loop.is_closed():
@@ -931,6 +1052,10 @@ class JarvisDesktopBridge(QObject):
             self._telemetry_stop.wait(1.5)
 
     async def _cleanup_async(self) -> None:
+        if self._heartbeat_task and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
+        if self._discovery_responder is not None:
+            self._discovery_responder.stop()
         if self._active_text_task and not self._active_text_task.done():
             self._active_text_task.cancel()
         if self._pipeline:

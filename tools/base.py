@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from jarvis.config import Settings
     from jarvis.core.llm import LLMClient
     from jarvis.core.memory import MemoryStore
+    from jarvis.core.mesh import MeshManager
     from jarvis.core.safety import SafetyGate
 
 
@@ -44,6 +45,7 @@ class ToolContext:
     memory: "MemoryStore"
     safety: "SafetyGate"
     llm: "LLMClient | None" = None
+    mesh: "MeshManager | None" = None
     source: str = "pc_voice"
     on_before_gui_action: Callable[[], None] | None = None
 

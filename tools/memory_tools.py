@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from tools.base import ToolContext, ToolResult, tool
 
 
@@ -23,6 +25,12 @@ async def remember_note(
     ctx: ToolContext, title: str, content: str, tags: str = ""
 ) -> ToolResult:
     note_id = await ctx.memory.save_note(title=title, content=content, tags=tags)
+    if (
+        ctx.mesh is not None
+        and ctx.settings.node.sync_memory_to_peers
+        and any(p.enabled for p in ctx.settings.node.peers)
+    ):
+        asyncio.create_task(ctx.mesh.sync_note_to_peers(title=title, content=content, tags=tags))
     return ToolResult(ok=True, message=f"Заметка #{note_id} «{title}» сохранена в памяти.")
 
 

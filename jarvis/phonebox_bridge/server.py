@@ -34,7 +34,12 @@ setup_environment()
 
 from jarvis.config import AIProviderConfig, load_settings, save_settings, upsert_env_secret
 from jarvis.core.engine import JarvisCore
-from jarvis.core.mesh import read_local_clipboard, write_local_clipboard
+from jarvis.core.local_llm_setup import (
+    discover_local_llm_servers,
+    extract_host_from_url,
+    warmup_local_model,
+)
+from jarvis.core.mesh import MeshDiscoveryResponder, read_local_clipboard, write_local_clipboard
 from jarvis.core.safety import PendingConfirmation
 from jarvis.core.theme_manager import (
     ALLOWED_ENVS,
@@ -930,6 +935,68 @@ class JarvisPhoneBoxBridge:
             {"ok": ok, "latency_ms": ms, "detail": detail, "models": models, "llm": self.core.llm.get_status()}
         )
 
+    async def handle_providers_autodiscover(self, request: web.Request) -> web.Response:
+        """Scan localhost, configured Mesh peer hosts, and optional extra hosts for local Qwen/Ollama/vLLM/llama.cpp."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        extra_hosts: list[str] = []
+        scan_lan = True
+        try:
+            if request.can_read_body:
+                body = await request.json()
+                if isinstance(body, dict):
+                    if isinstance(body.get("hosts"), list):
+                        extra_hosts.extend(str(h).strip() for h in body["hosts"] if str(h).strip())
+                    if "scan_lan" in body:
+                        scan_lan = bool(body["scan_lan"])
+        except Exception:
+            pass
+
+        for peer in self.core.settings.node.peers:
+            h = extract_host_from_url(peer.url)
+            if h:
+                extra_hosts.append(h)
+
+        if scan_lan:
+            try:
+                lan_nodes = await self.core.mesh.discover_lan_nodes(timeout_sec=0.8)
+                for n in lan_nodes:
+                    if n.get("ip"):
+                        extra_hosts.append(str(n["ip"]))
+            except Exception:
+                pass
+
+        servers = await discover_local_llm_servers(extra_hosts=extra_hosts)
+        return web.json_response({"ok": True, "servers": servers})
+
+    async def handle_providers_warmup(self, request: web.Request) -> web.Response:
+        """Pre-load the configured local Qwen model into GPU VRAM so the next voice command is instant."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        body: dict[str, Any] = {}
+        try:
+            if request.can_read_body:
+                raw = await request.json()
+                if isinstance(raw, dict):
+                    body = raw
+        except Exception:
+            pass
+
+        base_url = str(body.get("base_url", "")).strip() or self.core.settings.effective_local_llm_url
+        model = str(body.get("model", "")).strip() or self.core.settings.effective_local_llm_model
+        api_key = str(body.get("api_key", "")).strip() or self.core.settings.local_llm_api_key
+        if not base_url:
+            return web.json_response(
+                {"ok": False, "error": "Сначала укажите адрес локального Qwen (например http://192.168.1.50:11434/v1)."},
+                status=400,
+            )
+        ok, ms, detail = await warmup_local_model(base_url, model, api_key=api_key)
+        if ok:
+            self.core.llm.clear_provider_cooldown()
+        return web.json_response(
+            {"ok": ok, "latency_ms": ms, "detail": detail, "llm": self.core.llm.get_status()}
+        )
+
     # ── Multi-Device Mesh Endpoints ───────────────────────────────────────
 
     async def handle_mesh_info(self, request: web.Request) -> web.Response:
@@ -1080,6 +1147,55 @@ class JarvisPhoneBoxBridge:
         ok = await asyncio.to_thread(write_local_clipboard, text)
         return web.json_response({"ok": ok, "length": len(text)})
 
+    async def handle_mesh_clipboard_sync(self, request: web.Request) -> web.Response:
+        """Push local clipboard to a remote peer or pull clipboard from a remote peer."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        target = str(body.get("target", "")).strip()
+        direction = str(body.get("direction", "push")).strip().lower()
+        if not target:
+            return web.json_response({"error": "Укажите целевой узел"}, status=400)
+
+        if direction == "pull":
+            res = await self.core.mesh.pull_clipboard(target, write_local=True)
+            return web.json_response(res, status=200 if res.get("ok") else 502)
+
+        text = str(body.get("text", "")).strip() or await asyncio.to_thread(read_local_clipboard)
+        if not text:
+            return web.json_response({"ok": False, "error": "Локальный буфер обмена пуст."}, status=400)
+        res = await self.core.mesh.push_clipboard(target, text)
+        return web.json_response(res, status=200 if res.get("ok") else 502)
+
+    async def handle_mesh_discover(self, request: web.Request) -> web.Response:
+        """Discover other J.A.R.V.I.S. Omarchy nodes on the local network via UDP broadcast."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        discovered = await self.core.mesh.discover_lan_nodes(timeout_sec=1.4)
+        return web.json_response(
+            {
+                "ok": True,
+                "discovered": discovered,
+                "pairing": self.core.mesh.get_pairing_info(),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_mesh_pair_info(self, request: web.Request) -> web.Response:
+        """Return non-secret LAN pairing details (LAN IP, port, node ID) for easy setup."""
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        return web.json_response(
+            {"ok": True, **self.core.mesh.get_pairing_info()},
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def handle_mesh_memory_sync(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
@@ -1127,16 +1243,21 @@ class JarvisPhoneBoxBridge:
         app.router.add_get("/api/providers", self.handle_providers_get)
         app.router.add_post("/api/providers", self.handle_providers_post)
         app.router.add_post("/api/providers/test", self.handle_providers_test)
+        app.router.add_post("/api/providers/autodiscover", self.handle_providers_autodiscover)
+        app.router.add_post("/api/providers/warmup", self.handle_providers_warmup)
         app.router.add_post("/api/llm/config", self.handle_llm_config)
         app.router.add_post("/api/llm/test", self.handle_llm_test)
         # Multi-device Mesh routes
         app.router.add_get("/api/mesh/info", self.handle_mesh_info)
         app.router.add_get("/api/mesh/nodes", self.handle_mesh_nodes)
+        app.router.add_get("/api/mesh/pair-info", self.handle_mesh_pair_info)
+        app.router.add_post("/api/mesh/discover", self.handle_mesh_discover)
         app.router.add_post("/api/mesh/command", self.handle_mesh_command)
         app.router.add_post("/api/mesh/theme", self.handle_mesh_theme)
         app.router.add_post("/api/mesh/peers", self.handle_mesh_peers)
         app.router.add_get("/api/mesh/clipboard", self.handle_mesh_clipboard_get)
         app.router.add_post("/api/mesh/clipboard", self.handle_mesh_clipboard_post)
+        app.router.add_post("/api/mesh/clipboard/sync", self.handle_mesh_clipboard_sync)
         app.router.add_post("/api/mesh/memory/sync", self.handle_mesh_memory_sync)
         return app
 
@@ -1155,6 +1276,22 @@ async def run_server() -> None:
     bridge = JarvisPhoneBoxBridge(core, tts, token)
     await bridge.bootstrap_history()
     bridge._http_client = ClientSession()
+
+    discovery_responder = MeshDiscoveryResponder(core.settings)
+    await discovery_responder.start()
+
+    async def _mesh_heartbeat_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(20.0)
+                discovery_responder.reload_settings(core.settings)
+                await core.mesh.heartbeat_tick(llm_client=core.llm, theme=bridge.theme)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log.debug("Mesh heartbeat tick skipped: %s", exc)
+
+    heartbeat_task = asyncio.create_task(_mesh_heartbeat_loop())
 
     app = bridge.create_app()
     runner = web.AppRunner(app, access_log=None)
@@ -1176,6 +1313,12 @@ async def run_server() -> None:
     try:
         await stop_ev.wait()
     finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        discovery_responder.stop()
         await runner.cleanup()
         if bridge._http_client and not bridge._http_client.closed:
             await bridge._http_client.close()

@@ -804,6 +804,21 @@ class JarvisHudWindow(QWidget):
         self.lbl_providers_summary.setWordWrap(True)
         lay.addWidget(self.lbl_providers_summary)
 
+        auto_row = QHBoxLayout()
+        auto_row.setSpacing(6)
+        btn_scan_qwen = QPushButton("НАЙТИ QWEN В СЕТИ")
+        btn_scan_qwen.setObjectName("ControlBtn")
+        btn_scan_qwen.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_scan_qwen.clicked.connect(self._autodiscover_qwen_clicked)
+        auto_row.addWidget(btn_scan_qwen)
+
+        btn_warmup = QPushButton("ПРОГРЕТЬ VRAM")
+        btn_warmup.setObjectName("ControlBtn")
+        btn_warmup.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_warmup.clicked.connect(self._warmup_qwen_clicked)
+        auto_row.addWidget(btn_warmup)
+        lay.addLayout(auto_row)
+
         lbl_form = QLabel("ДОБАВИТЬ / НАСТРОИТЬ API")
         lbl_form.setObjectName("PanelTitle")
         lay.addWidget(lbl_form)
@@ -890,6 +905,11 @@ class JarvisHudWindow(QWidget):
         hdr = QLabel("УСТРОЙСТВА MESH")
         hdr.setObjectName("PanelTitle")
         hdr_row.addWidget(hdr, stretch=1)
+        btn_scan = QPushButton("СКАН LAN")
+        btn_scan.setObjectName("SmallAction")
+        btn_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_scan.clicked.connect(self._scan_mesh_clicked)
+        hdr_row.addWidget(btn_scan)
         btn_ref = QPushButton("ОБНОВИТЬ")
         btn_ref.setObjectName("SmallAction")
         btn_ref.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -912,10 +932,30 @@ class JarvisHudWindow(QWidget):
         self.cb_target_node.currentIndexChanged.connect(self._on_target_combo_changed)
         lay.addWidget(self.cb_target_node)
 
+        cb_row = QHBoxLayout()
+        cb_row.setSpacing(6)
+        btn_cb_push = QPushButton("БУФЕР -> УЗЕЛ")
+        btn_cb_push.setObjectName("ControlBtn")
+        btn_cb_push.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cb_push.clicked.connect(lambda: self.bridge.sync_clipboard_with_peer(self._target_device, "push"))
+        cb_row.addWidget(btn_cb_push)
+
+        btn_cb_pull = QPushButton("БУФЕР <- УЗЕЛ")
+        btn_cb_pull.setObjectName("ControlBtn")
+        btn_cb_pull.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cb_pull.clicked.connect(lambda: self.bridge.sync_clipboard_with_peer(self._target_device, "pull"))
+        cb_row.addWidget(btn_cb_pull)
+        lay.addLayout(cb_row)
+
         self.lbl_nodes_summary = QLabel(f"{self._node_name}: ОНЛАЙН")
         self.lbl_nodes_summary.setObjectName("CfgKey")
         self.lbl_nodes_summary.setWordWrap(True)
         lay.addWidget(self.lbl_nodes_summary)
+
+        self.lbl_mesh_status = QLabel("Нажмите СКАН LAN, чтобы найти второй ПК автоматически.")
+        self.lbl_mesh_status.setObjectName("CfgKey")
+        self.lbl_mesh_status.setWordWrap(True)
+        lay.addWidget(self.lbl_mesh_status)
 
         lbl_p = QLabel("ДОБАВИТЬ УЗЕЛ OMARCHY PC")
         lbl_p.setObjectName("PanelTitle")
@@ -1301,6 +1341,21 @@ class JarvisHudWindow(QWidget):
             api_key=self.ed_prov_key.text().strip(),
         )
 
+    def _autodiscover_qwen_clicked(self) -> None:
+        self.lbl_qwen_status.setText("Ищу локальные серверы Qwen / Ollama / vLLM / llama.cpp в сети...")
+        self.bridge.autodiscover_local_llm()
+
+    def _warmup_qwen_clicked(self) -> None:
+        self.lbl_qwen_status.setText("Прогреваю локальную модель в VRAM...")
+        self.bridge.warmup_local_llm(
+            base_url=self.ed_prov_url.text().strip(),
+            model=self.ed_prov_model.text().strip(),
+        )
+
+    def _scan_mesh_clicked(self) -> None:
+        self.lbl_mesh_status.setText("Сканирую локальную сеть (UDP 8778)...")
+        self.bridge.discover_mesh_nodes()
+
     def _save_provider_clicked(self) -> None:
         name = self.ed_prov_name.text().strip()
         if not name:
@@ -1429,6 +1484,9 @@ class JarvisHudWindow(QWidget):
         self.bridge.llm_status_changed.connect(self._on_llm_status_changed)
         self.bridge.mesh_nodes_changed.connect(self._on_mesh_nodes_changed)
         self.bridge.qwen_test_result.connect(self._on_qwen_test_result)
+        self.bridge.qwen_autodiscover_result.connect(self._on_qwen_autodiscover_result)
+        self.bridge.mesh_discover_result.connect(self._on_mesh_discover_result)
+        self.bridge.mesh_action_status.connect(self._on_mesh_action_status)
         self.bridge.show_hud_requested.connect(self._restore_from_tray)
         self.bridge.hide_hud_requested.connect(self._hide_for_gui_action)
         self.bridge.toggle_hud_requested.connect(self._toggle_hud_visibility)
@@ -1706,6 +1764,46 @@ class JarvisHudWindow(QWidget):
             self.lbl_qwen_status.setText(f"OK: {detail} ({ms:.0f} мс)")
         else:
             self.lbl_qwen_status.setText(f"НЕДОСТУПЕН ({detail}) — работает авто-резерв.")
+
+    def _on_qwen_autodiscover_result(self, servers: list) -> None:
+        if not servers:
+            self.lbl_qwen_status.setText("Локальные серверы Qwen/Ollama не найдены. Запустите сервер и повторите.")
+            return
+        best = servers[0]
+        rec_model = str(best.get("recommended_model") or "qwen4")
+        q_idx = self.cb_edit_provider.findData("qwen4_local")
+        if q_idx >= 0:
+            self.cb_edit_provider.setCurrentIndex(q_idx)
+        self.ed_prov_name.setText(f"Qwen 4 ({best.get('engine', 'Local')})")
+        self.ed_prov_url.setText(str(best.get("base_url", "")))
+        self.ed_prov_model.setText(rec_model)
+        self.cb_prov_kind.setCurrentIndex(0)
+        self.sp_prov_prio.setValue(1)
+        self.lbl_qwen_status.setText(
+            f"Найден {best.get('engine')}: {best.get('base_url')} · {rec_model} ({best.get('latency_ms', 0)} мс). "
+            "Нажмите СОХРАНИТЬ API."
+        )
+
+    def _on_mesh_discover_result(self, nodes: list, pairing: dict) -> None:
+        own_url = pairing.get("url", "")
+        if not nodes:
+            self.lbl_mesh_status.setText(
+                f"Новых узлов в LAN не найдено. Этот узел: {own_url}" if own_url else "Новых узлов в LAN не найдено."
+            )
+            return
+        first = nodes[0]
+        self.ed_peer_name.setText(str(first.get("name", "Основной ПК")))
+        self.ed_peer_id.setText(str(first.get("id", "pc")))
+        self.ed_peer_url.setText(str(first.get("url", "")))
+        if not self.ed_peer_aliases.text().strip() and first.get("id") == "pc":
+            self.ed_peer_aliases.setText("пк, комп, компьютер, pc")
+        extra = f" · Qwen: {first.get('local_llm_model')}" if first.get("has_local_llm") else ""
+        self.lbl_mesh_status.setText(
+            f"Найден узел: {first.get('name')} ({first.get('url')}{extra}). Нажмите ПОДКЛЮЧИТЬ УЗЕЛ."
+        )
+
+    def _on_mesh_action_status(self, text: str) -> None:
+        self.lbl_mesh_status.setText(text)
 
     def _on_telemetry_data(self, d: dict) -> None:
         cpu = float(d.get("cpu_pct", 0.0))

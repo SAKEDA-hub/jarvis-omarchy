@@ -8,6 +8,7 @@ Omarchy Linux machines running J.A.R.V.I.S.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -21,10 +22,12 @@ import httpx
 import psutil
 
 from jarvis.config import PeerNodeConfig, Settings, save_settings
+from jarvis.core.local_llm_setup import get_lan_ip
 
 log = logging.getLogger("jarvis.mesh")
 
 TOKEN_FILE = Path.home() / ".config" / "jarvis-phonebox" / "token"
+MESH_DISCOVERY_PORT = 8778
 
 _ALL_TARGETS = {"all", "все", "везде", "всех", "всех устройствах", "обоих"}
 _LOCAL_TARGETS = {"local", "this", "self", "здесь", "тут", "локально", "этот"}
@@ -79,10 +82,53 @@ class MeshManager:
         self._peer_cache: dict[str, dict[str, Any]] = {}
         self._peer_cache_ts: float = 0.0
         self._cache_ttl: float = 8.0
+        self._peer_online_state: dict[str, bool] = {}
+        self._http_pool: httpx.AsyncClient | None = None
+
+    def _get_http_pool(self) -> httpx.AsyncClient:
+        """Return a persistent HTTP Keep-Alive pool for low-latency LAN Mesh calls."""
+        if self._http_pool is None or self._http_pool.is_closed:
+            self._http_pool = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_keepalive_connections=16,
+                    max_connections=32,
+                    keepalive_expiry=60.0,
+                )
+            )
+        return self._http_pool
+
+    async def close(self) -> None:
+        """Close persistent HTTP pool cleanly on shutdown."""
+        if self._http_pool is not None and not self._http_pool.is_closed:
+            try:
+                await self._http_pool.aclose()
+            except Exception:
+                pass
+        self._http_pool = None
 
     def reload_settings(self, settings: Settings) -> None:
         self.settings = settings
         self._peer_cache_ts = 0.0
+
+    def get_pairing_info(self) -> dict[str, Any]:
+        """Return non-secret LAN pairing details for connecting another Omarchy machine or PhoneBox."""
+        cfg = self.settings.node
+        lan_ip = get_lan_ip()
+        return {
+            "node_id": cfg.id,
+            "node_name": cfg.name,
+            "role": cfg.role,
+            "hostname": socket.gethostname(),
+            "lan_ip": lan_ip,
+            "port": cfg.port,
+            "url": f"http://{lan_ip}:{cfg.port}",
+            "discovery_port": MESH_DISCOVERY_PORT,
+            "has_local_llm": bool(self.settings.has_local_llm),
+            "local_llm_url": self.settings.effective_local_llm_url if self.settings.has_local_llm else "",
+            "peers_count": len(cfg.peers),
+            "token_hint": "~/.config/jarvis-phonebox/token",
+            "setup_command": "bash scripts/setup_qwen_pc.sh",
+        }
 
     def _peer_token(self, peer: PeerNodeConfig) -> str:
         if peer.token_env:
@@ -216,25 +262,29 @@ class MeshManager:
         t0 = time.perf_counter()
         timeout = httpx.Timeout(connect=1.5, read=2.5, write=2.0, pool=2.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.get(f"{base}/api/mesh/info", headers=self._peer_headers(peer))
-                ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    base_entry.update(
-                        {
-                            "online": True,
-                            "latency_ms": ms,
-                            "hostname": data.get("hostname", ""),
-                            "role": data.get("role", "node"),
-                            "telemetry": data.get("telemetry") or {},
-                            "llm": data.get("llm") or {},
-                            "capabilities": data.get("capabilities") or list(peer.capabilities),
-                            "theme_preset": data.get("theme_preset", ""),
-                        }
-                    )
-                else:
-                    base_entry["error"] = f"HTTP {resp.status_code}"
+            client = self._get_http_pool()
+            resp = await client.get(
+                f"{base}/api/mesh/info",
+                headers=self._peer_headers(peer),
+                timeout=timeout,
+            )
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if resp.status_code == 200:
+                data = resp.json()
+                base_entry.update(
+                    {
+                        "online": True,
+                        "latency_ms": ms,
+                        "hostname": data.get("hostname", ""),
+                        "role": data.get("role", "node"),
+                        "telemetry": data.get("telemetry") or {},
+                        "llm": data.get("llm") or {},
+                        "capabilities": data.get("capabilities") or list(peer.capabilities),
+                        "theme_preset": data.get("theme_preset", ""),
+                    }
+                )
+            else:
+                base_entry["error"] = f"HTTP {resp.status_code}"
         except Exception as exc:
             base_entry["error"] = str(exc)[:100]
         return base_entry
@@ -298,33 +348,34 @@ class MeshManager:
         base = _normalize_peer_url(peer.url)
         timeout = httpx.Timeout(connect=2.5, read=45.0, write=5.0, pool=5.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(
-                    f"{base}/api/mesh/command",
-                    headers=self._peer_headers(peer),
-                    json={
-                        "text": text,
-                        "source": f"mesh:{self.settings.node.id}:{source}",
-                        "origin_node": self.settings.node.id,
-                        "target": "local",
-                    },
-                )
-                data = resp.json() if resp.content else {}
-                if resp.status_code >= 400:
-                    return {
-                        "ok": False,
-                        "node_id": peer.id,
-                        "node_name": peer.name,
-                        "error": data.get("error") or f"HTTP {resp.status_code}",
-                    }
+            client = self._get_http_pool()
+            resp = await client.post(
+                f"{base}/api/mesh/command",
+                headers=self._peer_headers(peer),
+                timeout=timeout,
+                json={
+                    "text": text,
+                    "source": f"mesh:{self.settings.node.id}:{source}",
+                    "origin_node": self.settings.node.id,
+                    "target": "local",
+                },
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code >= 400:
                 return {
-                    "ok": True,
+                    "ok": False,
                     "node_id": peer.id,
                     "node_name": peer.name,
-                    "reply": str(data.get("reply") or data.get("text") or "Выполнено, сэр."),
-                    "tier": data.get("tier", "MESH"),
-                    "tools": data.get("tools") or [],
+                    "error": data.get("error") or f"HTTP {resp.status_code}",
                 }
+            return {
+                "ok": True,
+                "node_id": peer.id,
+                "node_name": peer.name,
+                "reply": str(data.get("reply") or data.get("text") or "Выполнено, сэр."),
+                "tier": data.get("tier", "MESH"),
+                "tools": data.get("tools") or [],
+            }
         except Exception as exc:
             log.warning("Mesh dispatch to %s (%s) failed: %s", peer.id, base, exc)
             return {
@@ -334,6 +385,25 @@ class MeshManager:
                 "error": f"Нет связи с {peer.name}: {exc}",
             }
 
+    async def _push_theme_to_peer(self, peer: PeerNodeConfig, theme: dict[str, str]) -> str | None:
+        base = _normalize_peer_url(peer.url)
+        if not base:
+            return None
+        timeout = httpx.Timeout(connect=1.5, read=3.0, write=2.0, pool=2.0)
+        try:
+            client = self._get_http_pool()
+            resp = await client.post(
+                f"{base}/api/mesh/theme",
+                headers=self._peer_headers(peer),
+                timeout=timeout,
+                json={"theme": theme, "propagate": False, "origin_node": self.settings.node.id},
+            )
+            if 200 <= resp.status_code < 300:
+                return peer.id
+        except Exception as exc:
+            log.debug("Theme sync to peer %s skipped: %s", peer.id, exc)
+        return None
+
     async def broadcast_theme(self, theme: dict[str, str]) -> list[str]:
         """Push unified Stark theme to all enabled remote peer nodes (non-looping)."""
         if not self.settings.node.sync_theme_to_peers:
@@ -341,26 +411,7 @@ class MeshManager:
         peers = [p for p in self.settings.node.peers if p.enabled]
         if not peers:
             return []
-
-        async def _push(peer: PeerNodeConfig) -> str | None:
-            base = _normalize_peer_url(peer.url)
-            if not base:
-                return None
-            timeout = httpx.Timeout(connect=1.5, read=3.0, write=2.0, pool=2.0)
-            try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(
-                        f"{base}/api/mesh/theme",
-                        headers=self._peer_headers(peer),
-                        json={"theme": theme, "propagate": False, "origin_node": self.settings.node.id},
-                    )
-                    if 200 <= resp.status_code < 300:
-                        return peer.id
-            except Exception as exc:
-                log.debug("Theme sync to peer %s skipped: %s", peer.id, exc)
-            return None
-
-        results = await asyncio.gather(*(_push(p) for p in peers), return_exceptions=True)
+        results = await asyncio.gather(*(self._push_theme_to_peer(p, theme) for p in peers), return_exceptions=True)
         return [r for r in results if isinstance(r, str)]
 
     async def sync_note_to_peers(self, title: str, content: str, tags: str = "") -> list[str]:
@@ -372,22 +423,25 @@ class MeshManager:
 
         async def _push(peer: PeerNodeConfig) -> str | None:
             base = _normalize_peer_url(peer.url)
+            if not base:
+                return None
             timeout = httpx.Timeout(connect=1.5, read=4.0, write=2.0, pool=2.0)
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(
-                        f"{base}/api/mesh/memory/sync",
-                        headers=self._peer_headers(peer),
-                        json={
-                            "kind": "note",
-                            "title": title,
-                            "content": content,
-                            "tags": tags,
-                            "origin_node": self.settings.node.id,
-                        },
-                    )
-                    if 200 <= resp.status_code < 300:
-                        return peer.id
+                client = self._get_http_pool()
+                resp = await client.post(
+                    f"{base}/api/mesh/memory/sync",
+                    headers=self._peer_headers(peer),
+                    timeout=timeout,
+                    json={
+                        "kind": "note",
+                        "title": title,
+                        "content": content,
+                        "tags": tags,
+                        "origin_node": self.settings.node.id,
+                    },
+                )
+                if 200 <= resp.status_code < 300:
+                    return peer.id
             except Exception:
                 pass
             return None
@@ -402,17 +456,165 @@ class MeshManager:
         base = _normalize_peer_url(peer.url)
         timeout = httpx.Timeout(connect=2.0, read=5.0, write=3.0, pool=3.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(
-                    f"{base}/api/mesh/clipboard",
-                    headers=self._peer_headers(peer),
-                    json={"text": text, "origin_node": self.settings.node.id},
-                )
-                if 200 <= resp.status_code < 300:
-                    return {"ok": True, "node_name": peer.name}
-                return {"ok": False, "error": f"HTTP {resp.status_code}"}
+            client = self._get_http_pool()
+            resp = await client.post(
+                f"{base}/api/mesh/clipboard",
+                headers=self._peer_headers(peer),
+                timeout=timeout,
+                json={"text": text, "origin_node": self.settings.node.id},
+            )
+            if 200 <= resp.status_code < 300:
+                return {"ok": True, "node_name": peer.name, "length": len(text)}
+            return {"ok": False, "error": f"HTTP {resp.status_code}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    async def pull_clipboard(self, target: str, *, write_local: bool = True) -> dict[str, Any]:
+        """Pull clipboard text from a remote peer and optionally copy it to the local clipboard."""
+        peer = self.resolve_peer(target)
+        if peer is None:
+            return {"ok": False, "error": f"Устройство «{target}» не найдено."}
+        base = _normalize_peer_url(peer.url)
+        timeout = httpx.Timeout(connect=2.0, read=5.0, write=3.0, pool=3.0)
+        try:
+            client = self._get_http_pool()
+            resp = await client.get(
+                f"{base}/api/mesh/clipboard",
+                headers=self._peer_headers(peer),
+                timeout=timeout,
+            )
+            if not (200 <= resp.status_code < 300):
+                return {"ok": False, "error": f"HTTP {resp.status_code}"}
+            data = resp.json() if resp.content else {}
+            text = str(data.get("text") or "")
+            if not text:
+                return {"ok": False, "node_name": peer.name, "error": f"Буфер обмена на {peer.name} пуст."}
+            copied = write_local_clipboard(text) if write_local else False
+            return {
+                "ok": True,
+                "node_id": peer.id,
+                "node_name": peer.name,
+                "text": text,
+                "length": len(text),
+                "copied": copied,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def heartbeat_tick(
+        self,
+        *,
+        llm_client: Any = None,
+        theme: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Probe enabled peers; auto-heal Qwen cooldown and sync theme when a peer comes online.
+
+        Zero-cost no-op when no remote peers are configured.
+        """
+        peers = [p for p in self.settings.node.peers if p.enabled]
+        if not peers:
+            return {"checked": 0, "came_online": [], "went_offline": []}
+
+        results = await asyncio.gather(*(self._probe_peer(p) for p in peers), return_exceptions=True)
+        came_online: list[str] = []
+        went_offline: list[str] = []
+        new_cache: dict[str, dict[str, Any]] = {}
+
+        for peer, res in zip(peers, results):
+            if not isinstance(res, dict):
+                continue
+            new_cache[peer.id] = res
+            is_online = bool(res.get("online"))
+            was_online = self._peer_online_state.get(peer.id, False)
+            self._peer_online_state[peer.id] = is_online
+
+            if is_online and not was_online:
+                came_online.append(peer.id)
+                log.info("Mesh peer %s (%s) came online (%.1f ms)", peer.id, peer.name, res.get("latency_ms") or 0.0)
+                if llm_client is not None and hasattr(llm_client, "clear_provider_cooldown"):
+                    llm_client.clear_provider_cooldown()
+                if theme and self.settings.node.sync_theme_to_peers:
+                    await self._push_theme_to_peer(peer, theme)
+            elif not is_online and was_online:
+                went_offline.append(peer.id)
+                log.info("Mesh peer %s (%s) went offline", peer.id, peer.name)
+
+        self._peer_cache = new_cache
+        self._peer_cache_ts = time.monotonic()
+        return {"checked": len(peers), "came_online": came_online, "went_offline": went_offline}
+
+    async def discover_lan_nodes(
+        self,
+        *,
+        timeout_sec: float = 1.5,
+        port: int = MESH_DISCOVERY_PORT,
+        target_hosts: list[str] | None = None,
+        include_self: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Discover J.A.R.V.I.S. nodes on the local network via non-secret UDP broadcast."""
+        loop = asyncio.get_running_loop()
+        local_ip = get_lan_ip()
+        local_id = self.settings.node.id.lower()
+        existing_ids = {p.id.lower() for p in self.settings.node.peers}
+        existing_urls = {_normalize_peer_url(p.url) for p in self.settings.node.peers}
+        found: dict[str, dict[str, Any]] = {}
+
+        class _ClientProto(asyncio.DatagramProtocol):
+            def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+                if len(data) > 2048:
+                    return
+                try:
+                    msg = json.loads(data.decode("utf-8", errors="ignore"))
+                except Exception:
+                    return
+                if not isinstance(msg, dict) or msg.get("type") != "jarvis_node":
+                    return
+                sender_ip = addr[0]
+                node_id = str(msg.get("id") or "node").strip()
+                node_port = int(msg.get("port") or 8777)
+                if not include_self and node_id.lower() == local_id and sender_ip in ("127.0.0.1", local_ip):
+                    return
+                url = f"http://{sender_ip}:{node_port}"
+                key = f"{node_id.lower()}@{sender_ip}:{node_port}"
+                found[key] = {
+                    "id": node_id,
+                    "name": str(msg.get("name") or node_id.upper()),
+                    "role": str(msg.get("role") or "node"),
+                    "hostname": str(msg.get("hostname") or ""),
+                    "ip": sender_ip,
+                    "port": node_port,
+                    "url": url,
+                    "has_local_llm": bool(msg.get("has_local_llm")),
+                    "local_llm_url": str(msg.get("local_llm_url") or ""),
+                    "local_llm_model": str(msg.get("local_llm_model") or ""),
+                    "already_paired": (node_id.lower() in existing_ids) or (url in existing_urls),
+                }
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setblocking(False)
+        sock.bind(("0.0.0.0", 0))
+
+        transport, _ = await loop.create_datagram_endpoint(_ClientProto, sock=sock)
+        payload = json.dumps({"type": "jarvis_discover", "from": self.settings.node.id}).encode("utf-8")
+        destinations = [(h, port) for h in (target_hosts or ["255.255.255.255"])]
+        try:
+            for dest in destinations:
+                try:
+                    transport.sendto(payload, dest)
+                except OSError:
+                    pass
+            await asyncio.sleep(min(0.35, timeout_sec * 0.4))
+            for dest in destinations:
+                try:
+                    transport.sendto(payload, dest)
+                except OSError:
+                    pass
+            await asyncio.sleep(max(0.1, timeout_sec - min(0.35, timeout_sec * 0.4)))
+        finally:
+            transport.close()
+
+        return sorted(found.values(), key=lambda x: (not x["has_local_llm"], x["name"]))
 
     def upsert_peer(
         self,
@@ -480,3 +682,82 @@ def write_local_clipboard(text: str) -> bool:
         return proc.returncode == 0
     except Exception:
         return False
+
+
+class MeshDiscoveryResponder:
+    """Lightweight non-secret UDP LAN responder so other Omarchy machines find this node in 1 click."""
+
+    def __init__(self, settings: Settings, port: int = MESH_DISCOVERY_PORT) -> None:
+        self.settings = settings
+        self.port = port
+        self._transport: asyncio.DatagramTransport | None = None
+
+    def reload_settings(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def start(self) -> bool:
+        if self._transport is not None:
+            return True
+        loop = asyncio.get_running_loop()
+        parent = self
+
+        class _ResponderProto(asyncio.DatagramProtocol):
+            def connection_made(self, transport: asyncio.BaseTransport) -> None:
+                self.transport = transport
+
+            def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+                if len(data) > 1024:
+                    return
+                try:
+                    msg = json.loads(data.decode("utf-8", errors="ignore"))
+                except Exception:
+                    return
+                if not isinstance(msg, dict) or msg.get("type") != "jarvis_discover":
+                    return
+                cfg = parent.settings.node
+                reply = {
+                    "type": "jarvis_node",
+                    "id": cfg.id,
+                    "name": cfg.name,
+                    "role": cfg.role,
+                    "port": cfg.port,
+                    "hostname": socket.gethostname(),
+                    "has_local_llm": bool(parent.settings.has_local_llm),
+                    "local_llm_url": (
+                        parent.settings.effective_local_llm_url if parent.settings.has_local_llm else ""
+                    ),
+                    "local_llm_model": (
+                        parent.settings.effective_local_llm_model if parent.settings.has_local_llm else ""
+                    ),
+                }
+                try:
+                    self.transport.sendto(json.dumps(reply, ensure_ascii=False).encode("utf-8"), addr)
+                except OSError:
+                    pass
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        sock.setblocking(False)
+        try:
+            sock.bind(("0.0.0.0", self.port))
+            transport, _ = await loop.create_datagram_endpoint(_ResponderProto, sock=sock)
+            self._transport = transport
+            log.info("Mesh UDP LAN discovery responder listening on 0.0.0.0:%d", self.port)
+            return True
+        except OSError as exc:
+            sock.close()
+            log.debug("Mesh UDP discovery port %d unavailable (non-fatal): %s", self.port, exc)
+            return False
+
+    def stop(self) -> None:
+        if self._transport is not None:
+            try:
+                self._transport.close()
+            except Exception:
+                pass
+            self._transport = None

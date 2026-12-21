@@ -510,11 +510,18 @@
   <div class="drawer-hdr">
     <div class="drawer-title"><b>НЕЙРОСЕТИ И API</b> · АВТО-РЕЗЕРВ</div>
     <div class="drawer-actions">
-      <button id="autoProviderBtn" class="btn-mini" type="button">Авто-выбор</button>
+      <button id="scanQwenBtn" class="btn-mini" type="button">Найти Qwen</button>
+      <button id="warmupBtn" class="btn-mini" type="button">Прогреть VRAM</button>
+      <button id="autoProviderBtn" class="btn-mini" type="button">Авто</button>
       <button class="btn-mini" data-close-drawer type="button">Закрыть</button>
     </div>
   </div>
   <div class="scroll-body">
+    <div id="discoveredLlmSection" class="section-box" style="display:none;">
+      <div class="drawer-title"><b>НАЙДЕННЫЕ ЛОКАЛЬНЫЕ СЕРВЕРЫ (QWEN / OLLAMA / VLLM)</b></div>
+      <div id="discoveredLlmList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+
     <div class="section-box">
       <div class="drawer-title"><b>ПОДКЛЮЧЁННЫЕ ПРОВАЙДЕРЫ</b> (приоритет сверху вниз)</div>
       <div id="providersList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -573,14 +580,22 @@
   <div class="drawer-hdr">
     <div class="drawer-title"><b>УСТРОЙСТВА MESH</b> · ВЫБОР ЦЕЛИ</div>
     <div class="drawer-actions">
+      <button id="scanNodesBtn" class="btn-mini" type="button">Сканировать</button>
       <button id="refreshNodesBtn" class="btn-mini" type="button">Обновить</button>
       <button class="btn-mini" data-close-drawer type="button">Закрыть</button>
     </div>
   </div>
   <div class="scroll-body">
+    <div id="discoveredNodesSection" class="section-box" style="display:none;">
+      <div class="drawer-title"><b>НАЙДЕНЫ УЗЛЫ В ЛОКАЛЬНОЙ СЕТИ</b></div>
+      <div id="discoveredNodesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+
     <div class="section-box">
       <div class="drawer-title"><b>АКТИВНЫЕ УСТРОЙСТВА</b> (нажмите, чтобы выбрать цель команд)</div>
       <div id="nodesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <div id="meshStatusMsg" class="field-hint"></div>
+      <div id="pairInfoLine" class="field-hint"></div>
     </div>
 
     <div class="section-box">
@@ -709,6 +724,10 @@
   const providersList = document.getElementById('providersList');
   const apiStatusMsg = document.getElementById('apiStatusMsg');
   const autoProviderBtn = document.getElementById('autoProviderBtn');
+  const scanQwenBtn = document.getElementById('scanQwenBtn');
+  const warmupBtn = document.getElementById('warmupBtn');
+  const discoveredLlmSection = document.getElementById('discoveredLlmSection');
+  const discoveredLlmList = document.getElementById('discoveredLlmList');
   const provId = document.getElementById('provId');
   const provName = document.getElementById('provName');
   const provKind = document.getElementById('provKind');
@@ -721,6 +740,11 @@
   const provSaveBtn = document.getElementById('provSaveBtn');
 
   const nodesList = document.getElementById('nodesList');
+  const meshStatusMsg = document.getElementById('meshStatusMsg');
+  const pairInfoLine = document.getElementById('pairInfoLine');
+  const scanNodesBtn = document.getElementById('scanNodesBtn');
+  const discoveredNodesSection = document.getElementById('discoveredNodesSection');
+  const discoveredNodesList = document.getElementById('discoveredNodesList');
   const refreshNodesBtn = document.getElementById('refreshNodesBtn');
   const peerIdInput = document.getElementById('peerId');
   const peerNameInput = document.getElementById('peerName');
@@ -806,7 +830,18 @@
       chatPlaque.classList.remove('has-unread');
       chat.scrollTop = chat.scrollHeight;
       setTimeout(() => cmdInput.focus(), 180);
+    } else if (activeDrawer === 'devices') {
+      loadPairInfo();
     }
+  }
+
+  async function loadPairInfo() {
+    try {
+      const info = await api('/api/mesh/pair-info');
+      if (info && info.url) {
+        pairInfoLine.textContent = `Этот узел в LAN: ${info.url} (ID: ${info.node_id})`;
+      }
+    } catch (_) {}
   }
 
   chatPlaque.addEventListener('click', () => setDrawer('chat'));
@@ -1032,6 +1067,43 @@
       card.appendChild(info);
 
       if (!n.is_local) {
+        const btns = document.createElement('div');
+        btns.className = 'item-btns';
+
+        const pushCb = document.createElement('button');
+        pushCb.type = 'button';
+        pushCb.className = 'btn-mini';
+        pushCb.textContent = 'Буфер ->';
+        pushCb.title = 'Отправить буфер обмена на этот узел';
+        pushCb.onclick = async (e) => {
+          e.stopPropagation();
+          meshStatusMsg.textContent = `Отправка буфера на ${n.name}...`;
+          try {
+            const r = await api('/api/mesh/clipboard/sync', { method: 'POST', body: JSON.stringify({ target: n.id, direction: 'push' }) });
+            meshStatusMsg.textContent = `Буфер отправлен на ${r.node_name || n.name} (${r.length || 0} симв.).`;
+          } catch (err) {
+            meshStatusMsg.textContent = 'Ошибка буфера: ' + err.message;
+          }
+        };
+        btns.appendChild(pushCb);
+
+        const pullCb = document.createElement('button');
+        pullCb.type = 'button';
+        pullCb.className = 'btn-mini';
+        pullCb.textContent = 'Буфер <-';
+        pullCb.title = 'Забрать буфер обмена с этого узла';
+        pullCb.onclick = async (e) => {
+          e.stopPropagation();
+          meshStatusMsg.textContent = `Получение буфера с ${n.name}...`;
+          try {
+            const r = await api('/api/mesh/clipboard/sync', { method: 'POST', body: JSON.stringify({ target: n.id, direction: 'pull' }) });
+            meshStatusMsg.textContent = `Буфер получен с ${r.node_name || n.name} (${r.length || 0} симв.).`;
+          } catch (err) {
+            meshStatusMsg.textContent = 'Ошибка буфера: ' + err.message;
+          }
+        };
+        btns.appendChild(pullCb);
+
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'btn-mini danger';
@@ -1041,7 +1113,8 @@
           await api('/api/mesh/peers', { method: 'POST', body: JSON.stringify({ action: 'remove', id: n.id }) });
           poll();
         };
-        card.appendChild(del);
+        btns.appendChild(del);
+        card.appendChild(btns);
       }
 
       card.onclick = async () => {
@@ -1228,6 +1301,85 @@
     apiStatusMsg.textContent = 'Включён авто-выбор по приоритету (с резервом).';
     poll();
   });
+  scanQwenBtn.addEventListener('click', async () => {
+    apiStatusMsg.textContent = 'Сканирование localhost и узлов LAN на наличие Qwen / Ollama / vLLM / llama.cpp...';
+    discoveredLlmList.textContent = '';
+    try {
+      const r = await api('/api/providers/autodiscover', { method: 'POST', body: JSON.stringify({ scan_lan: true }) });
+      const servers = r.servers || [];
+      if (!servers.length) {
+        discoveredLlmSection.style.display = 'none';
+        apiStatusMsg.textContent = 'Локальные LLM-серверы не найдены. Запустите Ollama или llama.cpp и повторите.';
+        return;
+      }
+      discoveredLlmSection.style.display = 'flex';
+      apiStatusMsg.textContent = `Найдено локальных серверов: ${servers.length}. Нажмите «Подключить» на нужном.`;
+      servers.forEach(s => {
+        const card = document.createElement('div');
+        card.className = 'item-card';
+        const info = document.createElement('div');
+        info.className = 'item-info';
+        const title = document.createElement('div');
+        title.className = 'item-name';
+        title.textContent = `${s.engine} · ${s.host}:${s.port} (${s.latency_ms} мс)`;
+        const sub = document.createElement('div');
+        sub.className = 'item-sub';
+        sub.textContent = `${s.base_url} · модель: ${s.recommended_model || 'не указана'}`;
+        info.appendChild(title);
+        info.appendChild(sub);
+        card.appendChild(info);
+
+        const useBtn = document.createElement('button');
+        useBtn.type = 'button';
+        useBtn.className = 'btn-mini on';
+        useBtn.textContent = 'Подключить';
+        useBtn.onclick = async () => {
+          const recModel = s.recommended_model || 'qwen4';
+          await api('/api/providers', {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'upsert',
+              id: 'qwen4_local',
+              name: `Qwen 4 (${s.engine})`,
+              kind: 'openai_compatible',
+              base_url: s.base_url,
+              model: recModel,
+              vision_model: s.recommended_vision_model || '',
+              priority: 1,
+              enabled: true,
+              make_primary: false,
+            }),
+          });
+          await api('/api/providers', { method: 'POST', body: JSON.stringify({ action: 'activate', id: 'auto' }) });
+          apiStatusMsg.textContent = `Подключён ${s.engine} (${recModel}) с приоритетом P1 и облачным резервом.`;
+          discoveredLlmSection.style.display = 'none';
+          poll();
+        };
+        card.appendChild(useBtn);
+        discoveredLlmList.appendChild(card);
+      });
+    } catch (e) {
+      apiStatusMsg.textContent = 'Ошибка поиска: ' + e.message;
+    }
+  });
+  warmupBtn.addEventListener('click', async () => {
+    apiStatusMsg.textContent = 'Прогрев локальной модели в GPU VRAM...';
+    try {
+      const r = await api('/api/providers/warmup', {
+        method: 'POST',
+        body: JSON.stringify({
+          base_url: provUrl.value.trim(),
+          model: provModel.value.trim(),
+        }),
+      });
+      apiStatusMsg.textContent = r.ok
+        ? `VRAM прогрет: ${r.detail} (${r.latency_ms} мс)`
+        : `Прогрев не удался: ${r.detail || r.error}`;
+      poll();
+    } catch (e) {
+      apiStatusMsg.textContent = 'Ошибка прогрева: ' + e.message;
+    }
+  });
   provNewBtn.addEventListener('click', () => fillProviderForm(null));
   provTestBtn.addEventListener('click', async () => {
     apiStatusMsg.textContent = 'Проверка соединения...';
@@ -1275,6 +1427,64 @@
   });
 
   // Mesh Devices events
+  scanNodesBtn.addEventListener('click', async () => {
+    meshStatusMsg.textContent = 'Поиск узлов J.A.R.V.I.S. в локальной сети (UDP 8778)...';
+    discoveredNodesList.textContent = '';
+    try {
+      const r = await api('/api/mesh/discover', { method: 'POST', body: '{}' });
+      if (r.pairing && r.pairing.url) {
+        pairInfoLine.textContent = `Этот узел в LAN: ${r.pairing.url} (ID: ${r.pairing.node_id})`;
+      }
+      const list = r.discovered || [];
+      if (!list.length) {
+        discoveredNodesSection.style.display = 'none';
+        meshStatusMsg.textContent = 'Другие узлы в LAN не найдены. Запустите scripts/setup_qwen_pc.sh на втором ПК.';
+        return;
+      }
+      discoveredNodesSection.style.display = 'flex';
+      meshStatusMsg.textContent = `Найдено узлов в сети: ${list.length}.`;
+      list.forEach(dn => {
+        const card = document.createElement('div');
+        card.className = 'item-card';
+        const info = document.createElement('div');
+        info.className = 'item-info';
+        const title = document.createElement('div');
+        title.className = 'item-name';
+        title.textContent = `${dn.name} (${dn.id})`;
+        const sub = document.createElement('div');
+        sub.className = 'item-sub';
+        sub.textContent = dn.url + (dn.has_local_llm ? ` · Qwen: ${dn.local_llm_model || 'готов'}` : '');
+        info.appendChild(title);
+        info.appendChild(sub);
+        card.appendChild(info);
+
+        const connBtn = document.createElement('button');
+        connBtn.type = 'button';
+        connBtn.className = 'btn-mini on';
+        connBtn.textContent = dn.already_paired ? 'Обновить' : 'Подключить';
+        connBtn.onclick = async () => {
+          const res = await api('/api/mesh/peers', {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'upsert',
+              id: dn.id,
+              name: dn.name,
+              url: dn.url,
+              aliases: dn.id === 'pc' ? 'пк, комп, компьютер, pc' : dn.id,
+            }),
+          });
+          nodes = res.nodes || nodes;
+          renderNodes();
+          meshStatusMsg.textContent = `Узел «${dn.name}» подключён.`;
+          discoveredNodesSection.style.display = 'none';
+        };
+        card.appendChild(connBtn);
+        discoveredNodesList.appendChild(card);
+      });
+    } catch (e) {
+      meshStatusMsg.textContent = 'Ошибка сканирования: ' + e.message;
+    }
+  });
   addPeerBtn.addEventListener('click', async () => {
     const url = peerUrlInput.value.trim();
     if (!url) { setErr('Укажите адрес узла (например http://192.168.1.50:8777)'); return; }

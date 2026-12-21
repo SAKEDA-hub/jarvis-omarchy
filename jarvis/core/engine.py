@@ -140,6 +140,14 @@ class JarvisCore:
             await _browser.close()
         except Exception:
             pass
+        try:
+            await self.llm.close()
+        except Exception:
+            pass
+        try:
+            await self.mesh.close()
+        except Exception:
+            pass
         await self.memory.close()
 
     def apply_settings_update(self) -> None:
@@ -336,6 +344,7 @@ class JarvisCore:
             memory=self.memory,
             safety=self.safety,
             llm=self.llm,
+            mesh=self.mesh,
             source=source,
             on_before_gui_action=self.on_before_gui_action,
         )

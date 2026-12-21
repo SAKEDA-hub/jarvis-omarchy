@@ -16,7 +16,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from jarvis.config import AIProviderConfig, LocalLLMConfig, NodeMeshConfig, PeerNodeConfig, Settings, load_settings, save_settings, upsert_env_secret
 from jarvis.core.llm import LLMClient
-from jarvis.core.mesh import MeshManager
+from jarvis.core.local_llm_setup import pick_best_models, probe_openai_server, warmup_local_model
+from jarvis.core.mesh import MeshDiscoveryResponder, MeshManager
 from jarvis.core.theme_manager import PRESETS, build_theme, derive_palette, resolve_preset_key
 
 
@@ -253,16 +254,220 @@ async def test_mesh_routing_and_theme_broadcast() -> None:
         synced = await mesh.broadcast_theme(build_theme({"preset": "hulkbuster"}))
         assert synced == ["pc"]
         assert len(received_themes) == 1 and received_themes[0]["preset"] == "hulkbuster"
+        await mesh.close()
     finally:
         await runner.cleanup()
     print("✓ mesh_routing_and_theme_broadcast passed")
+
+
+async def test_local_qwen_inline_tool_calls_and_400_retry() -> None:
+    seen_payloads: list[dict] = []
+
+    async def handle_chat(req: web.Request) -> web.StreamResponse:
+        body = await req.json()
+        seen_payloads.append(body)
+        # Reject non-standard Qwen kwargs to verify automatic HTTP 400 fallback + memoization
+        if "chat_template_kwargs" in body or "think" in body or "keep_alive" in body:
+            return web.json_response({"error": "unsupported extra field"}, status=400)
+
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+        chunks = [
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "content": '<tool_call>{"name": "open_application", "arguments": {"app_name": "steam"}}</tool_call>'
+                        }
+                    }
+                ]
+            }
+        ]
+        for ch in chunks:
+            await resp.write(f"data: {json.dumps(ch, ensure_ascii=False)}\n\n".encode("utf-8"))
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        s = Settings(
+            local_llm=LocalLLMConfig(
+                enabled=True,
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="qwen4-local",
+                disable_thinking=True,
+            )
+        )
+        llm = LLMClient(s)
+        calls = []
+        async for ev in llm.stream_turn(
+            tier="T1_FAST",
+            system_prompt="You are Jarvis",
+            messages=[{"role": "user", "content": "Открой стим"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "open_application",
+                        "description": "open app",
+                        "parameters": {"type": "object", "properties": {"app_name": {"type": "string"}}},
+                    },
+                }
+            ],
+        ):
+            if ev.kind == "tool_calls":
+                calls.extend(ev.tool_calls)
+        assert len(calls) == 1
+        assert calls[0].name == "open_application"
+        assert calls[0].arguments == {"app_name": "steam"}
+        # First request had chat_template_kwargs -> 400 -> retried cleanly without it
+        assert len(seen_payloads) == 2
+        assert "chat_template_kwargs" in seen_payloads[0]
+        assert "chat_template_kwargs" not in seen_payloads[1]
+        await llm.close()
+    finally:
+        await runner.cleanup()
+    print("✓ local_qwen_inline_tool_calls_and_400_retry passed")
+
+
+async def test_local_llm_autodiscover_and_warmup() -> None:
+    best_chat, best_vis = pick_best_models(["llama3:8b", "qwen4:32b", "qwen2.5-vl:7b"])
+    assert best_chat == "qwen4:32b"
+    assert best_vis == "qwen2.5-vl:7b"
+
+    async def handle_models(_req: web.Request) -> web.Response:
+        return web.json_response({"data": [{"id": "qwen4:32b"}, {"id": "qwen4-vl:7b"}]})
+
+    async def handle_chat(_req: web.Request) -> web.Response:
+        return web.json_response({"choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", handle_models)
+    app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        found = await probe_openai_server("127.0.0.1", port, "/v1", "Ollama")
+        assert found is not None
+        assert found["recommended_model"] == "qwen4:32b"
+        assert found["recommended_vision_model"] == "qwen4-vl:7b"
+
+        ok, ms, detail = await warmup_local_model(found["base_url"], "qwen4:32b")
+        assert ok is True and ms >= 0 and "qwen4:32b" in detail
+    finally:
+        await runner.cleanup()
+    print("✓ local_llm_autodiscover_and_warmup passed")
+
+
+async def test_mesh_clipboard_heartbeat_and_udp_discovery() -> None:
+    remote_clipboard = {"text": "Текст с основного ПК"}
+    synced_themes: list[dict] = []
+
+    async def handle_info(_req: web.Request) -> web.Response:
+        return web.json_response({"id": "pc", "name": "Основной ПК", "role": "node", "telemetry": {"cpu_pct": 9.0}})
+
+    async def handle_cb_get(_req: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "text": remote_clipboard["text"]})
+
+    async def handle_cb_post(req: web.Request) -> web.Response:
+        body = await req.json()
+        remote_clipboard["text"] = body["text"]
+        return web.json_response({"ok": True})
+
+    async def handle_theme(req: web.Request) -> web.Response:
+        body = await req.json()
+        synced_themes.append(body["theme"])
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_get("/api/mesh/info", handle_info)
+    app.router.add_get("/api/mesh/clipboard", handle_cb_get)
+    app.router.add_post("/api/mesh/clipboard", handle_cb_post)
+    app.router.add_post("/api/mesh/theme", handle_theme)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    responder = MeshDiscoveryResponder(
+        Settings(
+            node=NodeMeshConfig(id="pc", name="Основной ПК", role="node", port=port),
+            local_llm=LocalLLMConfig(enabled=True, base_url="http://127.0.0.1:11434/v1", model="qwen4"),
+        ),
+        port=18778,
+    )
+    started = await responder.start()
+    assert started is True
+
+    try:
+        s = Settings(
+            mesh_token="mesh-secret-never-broadcast",
+            local_llm=LocalLLMConfig(enabled=True, base_url="http://127.0.0.1:1/v1", model="qwen4"),
+            node=NodeMeshConfig(
+                id="laptop",
+                name="Ноутбук",
+                peers=[PeerNodeConfig(id="pc", name="Основной ПК", url=f"http://127.0.0.1:{port}", aliases=["пк", "комп"])],
+            ),
+        )
+        mesh = MeshManager(s)
+        llm = LLMClient(s)
+
+        # Put local provider in cooldown, then run heartbeat -> coming online clears cooldown & syncs theme!
+        llm._mark_failure("qwen4_local", "simulated offline")
+        assert llm._in_cooldown("qwen4_local") is True
+        hb = await mesh.heartbeat_tick(llm_client=llm, theme=build_theme({"preset": "stealth"}))
+        assert hb["came_online"] == ["pc"]
+        assert llm._in_cooldown("qwen4_local") is False
+        assert len(synced_themes) == 1 and synced_themes[0]["preset"] == "stealth"
+
+        # Clipboard pull & push
+        pulled = await mesh.pull_clipboard("pc", write_local=False)
+        assert pulled["ok"] is True and pulled["text"] == "Текст с основного ПК"
+        pushed = await mesh.push_clipboard("pc", "Новые данные с ноутбука")
+        assert pushed["ok"] is True and remote_clipboard["text"] == "Новые данные с ноутбука"
+
+        # UDP LAN discovery (non-secret!)
+        discovered = await mesh.discover_lan_nodes(
+            timeout_sec=0.5, port=18778, target_hosts=["127.0.0.1"], include_self=True
+        )
+        assert len(discovered) == 1
+        assert discovered[0]["id"] == "pc"
+        assert discovered[0]["has_local_llm"] is True
+        assert "mesh-secret-never-broadcast" not in json.dumps(discovered)
+        assert "token" not in discovered[0]
+
+        pair_info = mesh.get_pairing_info()
+        assert "url" in pair_info and "mesh-secret-never-broadcast" not in json.dumps(pair_info)
+
+        await mesh.close()
+        await llm.close()
+    finally:
+        responder.stop()
+        await runner.cleanup()
+    print("✓ mesh_clipboard_heartbeat_and_udp_discovery passed")
 
 
 async def main() -> None:
     test_theme_manager()
     test_config_no_secrets_saved()
     await test_local_qwen_streaming_and_tool_calls()
+    await test_local_qwen_inline_tool_calls_and_400_retry()
+    await test_local_llm_autodiscover_and_warmup()
     await test_mesh_routing_and_theme_broadcast()
+    await test_mesh_clipboard_heartbeat_and_udp_discovery()
     print("\nALL UNIFIED SYSTEM TESTS PASSED!")
 
 

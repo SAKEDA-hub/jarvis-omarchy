@@ -77,7 +77,7 @@ class PluginRegistry:
             categories.add("memory")
         if any(w in q for w in ("команд", "терминал", "bash", "sudo", "удали", "скрипт", "shell", "консол", "пакет", "установи", "pacman", "yay", "обнови систему", "прочитай файл")):
             categories.add("shell")
-        if any(w in q for w in ("устройств", "пк", "комп", "ноут", "сервер", "mesh", "буфер", "синхрониз", "передай", "удалён", "удален", "qwen", "квен")):
+        if any(w in q for w in ("устройств", "пк", "комп", "ноут", "сервер", "mesh", "буфер", "синхрониз", "передай", "забери", "возьми", "удалён", "удален", "qwen", "квен", "ollama", "оллам", "сети", "сканир")):
             categories.add("mesh")
 
         if not categories:

@@ -49,6 +49,8 @@ TOOL_LABELS_RU = {
     "list_connected_devices": "Проверяю устройства Mesh",
     "run_command_on_device": "Отправляю команду на устройство",
     "sync_clipboard_to_device": "Передаю буфер обмена",
+    "pull_clipboard_from_device": "Получаю буфер обмена",
+    "discover_mesh_and_qwen": "Сканирую сеть и Qwen",
     "sync_note_to_devices": "Синхронизирую заметку",
 }
 

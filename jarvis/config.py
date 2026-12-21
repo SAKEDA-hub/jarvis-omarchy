@@ -268,8 +268,26 @@ class Settings(BaseModel):
     telegram_user_id: int | None = None
 
     @property
+    def effective_local_llm_url(self) -> str:
+        if self.local_llm.base_url.strip():
+            return self.local_llm.base_url.strip()
+        for p in self.llm.providers:
+            if p.id == "qwen4_local" and p.base_url.strip():
+                return p.base_url.strip()
+        return ""
+
+    @property
+    def effective_local_llm_model(self) -> str:
+        if self.local_llm.model.strip():
+            return self.local_llm.model.strip()
+        for p in self.llm.providers:
+            if p.id == "qwen4_local" and p.model.strip():
+                return p.model.strip()
+        return "qwen4"
+
+    @property
     def has_local_llm(self) -> bool:
-        return bool(self.local_llm.enabled and self.local_llm.base_url.strip())
+        return bool(self.local_llm.enabled and self.effective_local_llm_url)
 
     @property
     def has_gemini(self) -> bool:

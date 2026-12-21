@@ -1,4 +1,12 @@
-"""Streaming async multi-provider LLM client (Local Qwen 4, any OpenAI-compatible API, Gemini, Groq)."""
+"""Streaming async multi-provider LLM client (Local Qwen 4, any OpenAI-compatible API, Gemini, Groq).
+
+Engineered for plug-and-play Local Qwen 4 readiness:
+- Persistent HTTP Keep-Alive connection pool (zero TCP handshake lag on LAN)
+- Automatic thinking suppression (chat_template_kwargs / <think> stripping) with safe fallback
+- Fallback parser for text-embedded <tool_call>{...}</tool_call> emitted by some GGUF/llama.cpp builds
+- Strict role/content normalization so Ollama, llama-server, vLLM, LM Studio, DeepSeek & OpenRouter all work cleanly
+- Instant health-cached fallback to Gemini / Groq when the local PC is offline
+"""
 
 from __future__ import annotations
 
@@ -6,6 +14,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +25,12 @@ import httpx
 from jarvis.config import AIProviderConfig, Settings, is_configured_secret
 
 log = logging.getLogger("jarvis.llm")
+
+# Fallback parser for Qwen/Hermes GGUF templates that emit tool calls inline in text
+_TEXT_TOOL_CALL_RE = re.compile(
+    r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -64,14 +79,46 @@ def _normalize_openai_base_url(raw_url: str) -> str:
     return url.rstrip("/")
 
 
+def _extract_inline_tool_calls(full_text: str) -> tuple[str, list[ToolCallRequest]]:
+    """Extract Qwen/Hermes <tool_call>{...}</tool_call> blocks if a local server didn't parse them."""
+    if "<tool_call>" not in full_text.lower():
+        return full_text, []
+    found: list[ToolCallRequest] = []
+    for idx, match in enumerate(_TEXT_TOOL_CALL_RE.finditer(full_text)):
+        try:
+            obj = json.loads(match.group(1))
+            if not isinstance(obj, dict):
+                continue
+            name = str(obj.get("name") or (obj.get("function") or {}).get("name") or "").strip()
+            args = obj.get("arguments")
+            if args is None and isinstance(obj.get("function"), dict):
+                args = obj["function"].get("arguments")
+            if isinstance(args, str):
+                args = json.loads(args)
+            if name:
+                found.append(
+                    ToolCallRequest(
+                        id=f"qwen_tc_{idx}_{int(time.time() * 1000)}",
+                        name=name,
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                )
+        except Exception:
+            continue
+    cleaned = _TEXT_TOOL_CALL_RE.sub("", full_text).strip()
+    return cleaned, found
+
+
 class LLMClient:
-    """Unified multi-provider async client with priority routing and zero-lag automatic fallback."""
+    """Unified multi-provider async client with Keep-Alive pooling, priority routing & zero-lag fallback."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._groq: Any = None
         self._gemini: Any = None
         self._gemini_vertex_mode: bool = settings.use_vertex_express
+        self._http_pool: httpx.AsyncClient | None = None
+        self._no_extra_kwargs_hosts: set[str] = set()
         self._cooldown_until: dict[str, float] = {}
         self._last_ok: dict[str, float] = {}
         self._last_error: dict[str, str] = {}
@@ -79,6 +126,28 @@ class LLMClient:
 
         self._init_cloud_clients()
         self._last_active_provider = self._initial_provider_label()
+
+    def _get_http_pool(self) -> httpx.AsyncClient:
+        """Return persistent Keep-Alive AsyncClient for ultra-low-latency LAN calls to Qwen 4."""
+        if self._http_pool is None or self._http_pool.is_closed:
+            self._http_pool = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=8, keepalive_expiry=60.0),
+                timeout=httpx.Timeout(
+                    connect=float(self.settings.local_llm.connect_timeout_sec or 2.0),
+                    read=float(self.settings.local_llm.timeout_sec or 45.0),
+                    write=15.0,
+                    pool=5.0,
+                ),
+            )
+        return self._http_pool
+
+    async def close(self) -> None:
+        if self._http_pool is not None and not self._http_pool.is_closed:
+            try:
+                await self._http_pool.aclose()
+            except Exception:
+                pass
+            self._http_pool = None
 
     def _ordered_candidates(self) -> list[AIProviderConfig]:
         providers = self.settings.effective_providers()
@@ -129,8 +198,18 @@ class LLMClient:
         self.settings = settings
         self._cooldown_until.clear()
         self._last_error.clear()
+        self._no_extra_kwargs_hosts.clear()
         self._init_cloud_clients()
         self._last_active_provider = self._initial_provider_label()
+
+    def clear_provider_cooldown(self, provider_id: str | None = None) -> None:
+        """Immediately re-enable a provider (called when Mesh heartbeat detects the Qwen 4 PC is online!)."""
+        if provider_id:
+            self._cooldown_until.pop(provider_id, None)
+            self._last_error.pop(provider_id, None)
+        else:
+            self._cooldown_until.clear()
+            self._last_error.clear()
 
     def _init_gemini(self, *, vertexai: bool) -> None:
         from google import genai
@@ -314,28 +393,22 @@ class LLMClient:
                 }
             ],
         }
-        timeout = httpx.Timeout(
-            connect=float(self.settings.local_llm.connect_timeout_sec or 2.0),
-            read=float(self.settings.local_llm.timeout_sec or 45.0),
-            write=15.0,
-            pool=5.0,
+        client = self._get_http_pool()
+        resp = await client.post(
+            f"{base_url}/chat/completions",
+            headers=self._openai_headers(self.settings.resolve_provider_key(provider)),
+            json=payload,
         )
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers=self._openai_headers(self.settings.resolve_provider_key(provider)),
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            choices = data.get("choices") or []
-            if not choices:
-                return ""
-            msg = choices[0].get("message") or {}
-            content = str(msg.get("content") or "").strip()
-            if "</think>" in content:
-                content = content.split("</think>", 1)[1].strip()
-            return content
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "").strip()
+        if "</think>" in content:
+            content = content.split("</think>", 1)[1].strip()
+        return content
 
     # ── Streaming Multi-Provider Turn with Automatic Fallback ─────────────
 
@@ -347,12 +420,10 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """Try active/prioritized AI providers in order with seamless fallback."""
         candidates = [p for p in self._ordered_candidates() if self._is_provider_ready(p)]
         last_exc: Exception | None = None
 
         for idx, provider in enumerate(candidates):
-            # Skip providers currently in cooldown unless it's the very last option
             if self._in_cooldown(provider.id) and idx < len(candidates) - 1:
                 continue
 
@@ -418,17 +489,79 @@ class LLMClient:
 
     @staticmethod
     def _build_openai_messages(system_prompt: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Normalize messages strictly for local llama.cpp / Ollama / vLLM / OpenAI servers."""
         payload_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for m in messages:
-            if m.get("role") == "assistant" and m.get("tool_calls"):
+        for idx, m in enumerate(messages):
+            role = m.get("role")
+            if role == "assistant" and m.get("tool_calls"):
                 clean_tcs = [
-                    {k: v for k, v in tc.items() if k != "thought_signature"}
-                    for tc in m["tool_calls"]
+                    {
+                        "id": str(tc.get("id") or f"call_{idx}_{j}"),
+                        "type": "function",
+                        "function": {
+                            "name": str((tc.get("function") or {}).get("name") or ""),
+                            "arguments": (
+                                (tc.get("function") or {}).get("arguments")
+                                if isinstance((tc.get("function") or {}).get("arguments"), str)
+                                else json.dumps((tc.get("function") or {}).get("arguments") or {}, ensure_ascii=False)
+                            ),
+                        },
+                    }
+                    for j, tc in enumerate(m["tool_calls"])
                 ]
-                payload_msgs.append({**m, "tool_calls": clean_tcs})
+                payload_msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": str(m.get("content") or ""),
+                        "tool_calls": clean_tcs,
+                    }
+                )
+            elif role == "tool":
+                payload_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(m.get("tool_call_id") or f"call_{idx}"),
+                        "name": str(m.get("name") or "tool"),
+                        "content": str(m.get("content") or ""),
+                    }
+                )
             else:
-                payload_msgs.append(m)
+                payload_msgs.append({"role": str(role or "user"), "content": str(m.get("content") or "")})
         return payload_msgs
+
+    def _build_local_payload(
+        self,
+        *,
+        provider: AIProviderConfig,
+        base_url: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        allow_extra_kwargs: bool,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": provider.model or "qwen4",
+            "messages": self._build_openai_messages(system_prompt, messages),
+            "temperature": self.settings.llm.temperature,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        # Optimize local Qwen/Ollama/vLLM latency (skip slow <think> chains & keep GPU weights warm)
+        if allow_extra_kwargs and base_url not in self._no_extra_kwargs_hosts:
+            low_model = (provider.model or "").lower()
+            is_local_lan = any(tok in base_url for tok in ("127.0.0.1", "localhost", "192.168.", "10.", "172."))
+            if provider.disable_thinking and ("qwen" in low_model or is_local_lan):
+                if ":11434" in base_url:
+                    # Ollama OpenAI-compat endpoint supports think:false & keep_alive
+                    payload["think"] = False
+                    payload["keep_alive"] = "30m"
+                elif is_local_lan:
+                    # vLLM / llama.cpp / local servers support chat_template_kwargs (auto-retries on 400/422)
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
 
     async def _stream_openai_compatible(
         self,
@@ -442,35 +575,40 @@ class LLMClient:
         if not base_url:
             raise RuntimeError(f"Base URL для {provider.name} не указан")
 
-        payload: dict[str, Any] = {
-            "model": provider.model or "qwen4",
-            "messages": self._build_openai_messages(system_prompt, messages),
-            "temperature": self.settings.llm.temperature,
-            "stream": True,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        timeout = httpx.Timeout(
-            connect=float(self.settings.local_llm.connect_timeout_sec or 2.0),
-            read=float(self.settings.local_llm.timeout_sec or 45.0),
-            write=10.0,
-            pool=5.0,
-        )
-
-        tc_acc: dict[int, dict[str, str]] = {}
-        in_think = False
-        think_buf = ""
         api_key = self.settings.resolve_provider_key(provider)
+        client = self._get_http_pool()
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        # Try with Qwen speed optimizations first; if a strict server returns 400/422, auto-retry clean payload!
+        for attempt_extra in (True, False):
+            if attempt_extra and base_url in self._no_extra_kwargs_hosts:
+                continue
+            payload = self._build_local_payload(
+                provider=provider,
+                base_url=base_url,
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                allow_extra_kwargs=attempt_extra,
+            )
+            had_extra = any(k in payload for k in ("think", "keep_alive", "chat_template_kwargs"))
+
+            tc_acc: dict[int, dict[str, str]] = {}
+            in_think = False
+            think_buf = ""
+            raw_text_buf: list[str] = []
+            buffering_inline_tc = False
+
             async with client.stream(
                 "POST",
                 f"{base_url}/chat/completions",
                 headers=self._openai_headers(api_key),
                 json=payload,
             ) as resp:
+                if resp.status_code in (400, 422) and had_extra and attempt_extra:
+                    # Server rejected optional think/keep_alive kwargs -> remember & retry standard OpenAI payload
+                    self._no_extra_kwargs_hosts.add(base_url)
+                    log.info("Server %s rejected optional Qwen kwargs (%d); retrying standard OpenAI payload.", base_url, resp.status_code)
+                    continue
                 if resp.status_code >= 400:
                     body = (await resp.aread()).decode("utf-8", errors="ignore")[:300]
                     raise RuntimeError(f"HTTP {resp.status_code}: {body}")
@@ -484,6 +622,7 @@ class LLMClient:
                         text = str(msg.get("content") or "")
                         if provider.disable_thinking and "</think>" in text:
                             text = text.split("</think>", 1)[1]
+                        text, inline_calls = _extract_inline_tool_calls(text)
                         if text:
                             yield StreamEvent(kind="text", text=text)
                         for idx, tc in enumerate(msg.get("tool_calls") or []):
@@ -495,6 +634,8 @@ class LLMClient:
                                 "name": str(fn.get("name") or ""),
                                 "arguments": json.dumps(parsed if isinstance(parsed, dict) else {}),
                             }
+                        if inline_calls and not tc_acc:
+                            yield StreamEvent(kind="tool_calls", tool_calls=inline_calls)
                 else:
                     async for raw_line in resp.aiter_lines():
                         line = raw_line.strip()
@@ -515,6 +656,7 @@ class LLMClient:
                         content = delta.get("content")
                         if content:
                             text_piece = str(content)
+                            cleaned_piece = ""
                             if provider.disable_thinking:
                                 if in_think:
                                     think_buf += text_piece
@@ -522,23 +664,27 @@ class LLMClient:
                                         _, after = think_buf.split("</think>", 1)
                                         in_think = False
                                         think_buf = ""
-                                        if after:
-                                            yield StreamEvent(kind="text", text=after)
+                                        cleaned_piece = after
                                 elif "<think>" in text_piece:
                                     before, rest = text_piece.split("<think>", 1)
-                                    if before:
-                                        yield StreamEvent(kind="text", text=before)
                                     if "</think>" in rest:
                                         _, after = rest.split("</think>", 1)
-                                        if after:
-                                            yield StreamEvent(kind="text", text=after)
+                                        cleaned_piece = before + after
                                     else:
+                                        cleaned_piece = before
                                         in_think = True
                                         think_buf = rest
                                 else:
-                                    yield StreamEvent(kind="text", text=text_piece)
+                                    cleaned_piece = text_piece
                             else:
-                                yield StreamEvent(kind="text", text=text_piece)
+                                cleaned_piece = text_piece
+
+                            if cleaned_piece:
+                                raw_text_buf.append(cleaned_piece)
+                                if "<tool_call" in cleaned_piece.lower() or buffering_inline_tc:
+                                    buffering_inline_tc = True
+                                else:
+                                    yield StreamEvent(kind="text", text=cleaned_piece)
 
                         for tc in delta.get("tool_calls") or []:
                             idx = int(tc.get("index", 0) or 0)
@@ -556,27 +702,36 @@ class LLMClient:
                                     else str(arg_val)
                                 )
 
-        if tc_acc:
-            calls: list[ToolCallRequest] = []
-            for idx in sorted(tc_acc):
-                item = tc_acc[idx]
-                if not item["name"]:
-                    continue
-                try:
-                    parsed_args = json.loads(item["arguments"]) if item["arguments"] else {}
-                except json.JSONDecodeError:
-                    parsed_args = {}
-                calls.append(
-                    ToolCallRequest(
-                        id=item["id"] or f"call_{idx}",
-                        name=item["name"],
-                        arguments=parsed_args if isinstance(parsed_args, dict) else {},
+            # Emit structured tool calls or fallback-parsed inline Qwen <tool_call> blocks
+            if tc_acc:
+                calls: list[ToolCallRequest] = []
+                for idx in sorted(tc_acc):
+                    item = tc_acc[idx]
+                    if not item["name"]:
+                        continue
+                    try:
+                        parsed_args = json.loads(item["arguments"]) if item["arguments"] else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    calls.append(
+                        ToolCallRequest(
+                            id=item["id"] or f"call_{idx}",
+                            name=item["name"],
+                            arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                        )
                     )
-                )
-            if calls:
-                yield StreamEvent(kind="tool_calls", tool_calls=calls)
+                if calls:
+                    yield StreamEvent(kind="tool_calls", tool_calls=calls)
+            elif buffering_inline_tc:
+                full = "".join(raw_text_buf)
+                cleaned_full, inline_calls = _extract_inline_tool_calls(full)
+                if inline_calls:
+                    yield StreamEvent(kind="tool_calls", tool_calls=inline_calls)
+                elif cleaned_full:
+                    yield StreamEvent(kind="text", text=cleaned_full)
 
-        yield StreamEvent(kind="done")
+            yield StreamEvent(kind="done")
+            return
 
     async def _stream_groq(
         self,
@@ -813,19 +968,22 @@ class LLMClient:
             return False, 0.0, "Адрес API (Base URL) не указан", []
 
         t0 = time.perf_counter()
-        timeout = httpx.Timeout(connect=2.5, read=5.0, write=5.0, pool=5.0)
+        client = self._get_http_pool()
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.get(f"{norm}/models", headers=self._openai_headers(api_key))
-                ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                if resp.status_code >= 400:
-                    return False, ms, f"HTTP {resp.status_code}", []
-                data = resp.json()
-                models = [str(m.get("id", "")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-                self._cooldown_until.pop(provider_id, None)
-                self._last_ok[provider_id] = time.time()
-                summary = f"Онлайн ({len(models)} мод.)" if models else "Онлайн"
-                return True, ms, summary, models[:25]
+            resp = await client.get(
+                f"{norm}/models",
+                headers=self._openai_headers(api_key),
+                timeout=httpx.Timeout(connect=2.0, read=4.0, write=3.0, pool=3.0),
+            )
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if resp.status_code >= 400:
+                return False, ms, f"HTTP {resp.status_code}", []
+            data = resp.json()
+            models = [str(m.get("id", "")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+            self._cooldown_until.pop(provider_id, None)
+            self._last_ok[provider_id] = time.time()
+            summary = f"Онлайн ({len(models)} мод.)" if models else "Онлайн"
+            return True, ms, summary, models[:25]
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
             self._mark_failure(provider_id, str(exc))
