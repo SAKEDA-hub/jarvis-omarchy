@@ -12,10 +12,11 @@ assistant:
   max_history_messages: 8
   max_tool_steps: 10
 ui:
-  theme: cyan
+  theme: mark7
   opacity: 94
   always_on_top: false
   target_fps: 30
+  chat_open_by_default: false
 llm:
   tier1_provider: gemini
   groq_fast_model: openai/gpt-oss-120b
@@ -25,6 +26,26 @@ llm:
   vision_model: gemini-3.5-flash-lite
   gemini_vertexai: 'false'
   temperature: 0.25
+local_llm:
+  enabled: false
+  provider_name: Qwen 4 Local
+  base_url: ''
+  model: qwen4
+  vision_model: ''
+  timeout_sec: 45.0
+  connect_timeout_sec: 2.0
+  health_ttl_sec: 15.0
+  fallback_to_cloud: true
+  disable_thinking: true
+node:
+  id: laptop
+  name: Ноутбук
+  role: hub
+  port: 8777
+  default_target: local
+  sync_theme_to_peers: true
+  sync_memory_to_peers: true
+  peers: []
 stt:
   backend: local
   model: base

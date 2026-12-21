@@ -65,6 +65,11 @@ class IslandIPCBridge:
             "audio_level": 0.0,
             "pending": None,
             "done_at": 0,
+            "accent_hex": "#29d3ff",
+            "theme_preset": "mark7",
+            "theme_name": "Mark VII",
+            "llm_badge": "",
+            "node_name": "",
             "ts": int(time.time() * 1000),
         }
 
@@ -112,6 +117,11 @@ class IslandIPCBridge:
         wake_word: bool | None = None,
         mic_muted: bool | None = None,
         pending: dict[str, str] | None = ...,  # type: ignore[assignment]
+        accent_hex: str | None = None,
+        theme_preset: str | None = None,
+        theme_name: str | None = None,
+        llm_badge: str | None = None,
+        node_name: str | None = None,
         mark_done: bool = False,
     ) -> None:
         self._state["alive"] = True
@@ -132,6 +142,16 @@ class IslandIPCBridge:
             self._state["mic_muted"] = bool(mic_muted)
         if pending is not ...:
             self._state["pending"] = pending
+        if accent_hex is not None:
+            self._state["accent_hex"] = accent_hex
+        if theme_preset is not None:
+            self._state["theme_preset"] = theme_preset
+        if theme_name is not None:
+            self._state["theme_name"] = theme_name
+        if llm_badge is not None:
+            self._state["llm_badge"] = llm_badge[:48]
+        if node_name is not None:
+            self._state["node_name"] = node_name[:48]
         if mark_done:
             self._state["done_at"] = int(time.time() * 1000)
         self._write_atomic()

@@ -11,7 +11,7 @@ Page {
     : (j.dropDown || j.state === "listening") ? Theme.green
     : j.state === "thinking" ? "#F59E0B"
     : j.state === "awaiting_confirmation" || j.state === "error" ? Theme.red
-    : "#38E2FF"
+    : (j.accentColor || "#29d3ff")
 
   implicitHeight: body.implicitHeight + 18
 
@@ -360,7 +360,7 @@ Page {
         fontSize: 12
         icon: "sparkles"
         text: "Запустить ИИ"
-        tint: "#38E2FF"
+        tint: page.j.accentColor || "#29d3ff"
         prominent: true
         onClicked: page.j.startCore()
       }
@@ -371,7 +371,7 @@ Page {
         fontSize: 12
         icon: "arrow-up-right"
         text: "Открыть окно"
-        tint: "#38E2FF"
+        tint: page.j.accentColor || "#29d3ff"
         onClicked: {
           page.j.openHud()
           page.island.collapse()

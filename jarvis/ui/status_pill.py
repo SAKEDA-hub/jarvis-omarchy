@@ -46,6 +46,10 @@ TOOL_LABELS_RU = {
     "read_file": "Читаю файл",
     "hyprland_control": "Управляю Hyprland",
     "system_power": "Питание системы",
+    "list_connected_devices": "Проверяю устройства Mesh",
+    "run_command_on_device": "Отправляю команду на устройство",
+    "sync_clipboard_to_device": "Передаю буфер обмена",
+    "sync_note_to_devices": "Синхронизирую заметку",
 }
 
 

@@ -2,65 +2,23 @@
 
 from __future__ import annotations
 
-import colorsys
 import json
-import re
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from jarvis.core.theme_manager import (
+    ALLOWED_ENVS,
+    ALLOWED_PHONEBOX_THEMES,
+    DEFAULT_THEME,
+    HEX_COLOR_RE,
+    PRESETS,
+    derive_palette,
+    hex_to_rgb,
+)
+
 PHONEBOX_CONFIG = Path.home() / ".config" / "PhoneBox" / "config.json"
 PHONEBOX_SETTINGS_URL = "http://127.0.0.1:8765/api/settings"
-
-ALLOWED_ENVS = ("hex", "scan", "radar", "dots", "clean")
-ALLOWED_PHONEBOX_THEMES = ("terminal", "depth", "neumorphism", "umber", "slate", "default")
-HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-
-PRESETS: dict[str, dict[str, str]] = {
-    "mark7":      {"name": "Mark VII",   "pb_theme": "terminal",    "accent": "#29d3ff", "env": "hex"},
-    "hulkbuster": {"name": "Hulkbuster", "pb_theme": "terminal",    "accent": "#ffb547", "env": "scan"},
-    "violet":     {"name": "Arc Violet", "pb_theme": "depth",       "accent": "#b47aff", "env": "dots"},
-    "stealth":    {"name": "Stealth",    "pb_theme": "slate",       "accent": "#34d399", "env": "radar"},
-    "crimson":    {"name": "Crimson",    "pb_theme": "neumorphism", "accent": "#ff4d5e", "env": "radar"},
-}
-
-
-def _hex_to_rgb_tuple(hex_color: str) -> tuple[int, int, int]:
-    h = hex_color.lstrip("#")
-    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-
-
-def _rgb_to_hex(r: float, g: float, b: float) -> str:
-    return "#{:02x}{:02x}{:02x}".format(
-        max(0, min(255, int(round(r * 255)))),
-        max(0, min(255, int(round(g * 255)))),
-        max(0, min(255, int(round(b * 255)))),
-    )
-
-
-def derive_palette(accent: str) -> dict[str, str]:
-    """Derive cohesive bg / cardBg / ice / muted colors from ANY hex accent so every line matches."""
-    r, g, b = _hex_to_rgb_tuple(accent)
-    h, s, _v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
-    bg = _rgb_to_hex(*colorsys.hsv_to_rgb(h, min(0.82, max(0.35, s * 0.9)), 0.06))
-    card_bg = _rgb_to_hex(*colorsys.hsv_to_rgb(h, min(0.75, max(0.28, s * 0.8)), 0.09))
-    ice = _rgb_to_hex(*colorsys.hsv_to_rgb(h, min(0.18, s * 0.25), 0.99))
-    muted = _rgb_to_hex(*colorsys.hsv_to_rgb(h, min(0.42, s * 0.52), 0.72))
-    return {"bg": bg, "card_bg": card_bg, "ice": ice, "muted": muted}
-
-
-DEFAULT_THEME: dict[str, str] = {
-    "preset": "mark7",
-    "pb_theme": "terminal",
-    "accent": "#29d3ff",
-    "env": "hex",
-    **derive_palette("#29d3ff"),
-}
-
-
-def hex_to_rgb(hex_color: str) -> str:
-    r, g, b = _hex_to_rgb_tuple(hex_color)
-    return f"{r}, {g}, {b}"
 
 
 def render_home_html(theme: dict[str, str]) -> str:

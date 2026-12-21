@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable
 from jarvis.config import Settings
 from jarvis.core.llm import LLMClient, ToolCallRequest
 from jarvis.core.memory import MemoryStore
+from jarvis.core.mesh import MeshManager
 from jarvis.core.plugin_loader import PluginRegistry
 from jarvis.core.router import CommandRouter
 from jarvis.core.safety import SafetyGate
@@ -110,6 +111,7 @@ class JarvisCore:
             user_title=settings.assistant.user_title,
         )
         self.llm = LLMClient(settings)
+        self.mesh = MeshManager(settings)
         self.sound_pack = JarvisSoundPack()
         self._initialized = False
         self._active_until: float = 0.0
@@ -141,11 +143,13 @@ class JarvisCore:
         await self.memory.close()
 
     def apply_settings_update(self) -> None:
-        """Refresh router persona immediately after live UI customization."""
+        """Refresh router persona, local LLM client, and mesh config after live UI customization."""
         self.router.update_persona(
             use_sir=self.settings.assistant.use_sir,
             user_title=self.settings.assistant.user_title,
         )
+        self.llm.reload_settings(self.settings)
+        self.mesh.reload_settings(self.settings)
 
     @property
     def is_awake(self) -> bool:
@@ -278,6 +282,31 @@ class JarvisCore:
 
         if not cleaned_text:
             return CoreResponse(text="", tier="EMPTY", metrics=metrics)
+
+        # 0.25. Multi-device natural-language routing ("на компе открой стим", "на всех устройствах пауза")
+        if not source.startswith("mesh:"):
+            mesh_target, mesh_cmd = self.mesh.extract_target_device(cleaned_text)
+            if mesh_target and mesh_target != "local":
+                await self.memory.add_message("user", cleaned_text, source=source)
+                self._emit_tool_status("start", "run_command_on_device")
+                try:
+                    res = await self.mesh.dispatch_command(mesh_target, mesh_cmd, source=source)
+                finally:
+                    self._emit_tool_status("done", "run_command_on_device")
+                reply = (
+                    res.get("reply")
+                    if res.get("ok")
+                    else (res.get("error") or f"Не удалось связаться с {mesh_target}.")
+                )
+                reply = self._format_sir_reply(str(reply or "Выполнено"))
+                await self._emit_chunk(on_text_chunk, reply)
+                await self.memory.add_message("assistant", reply, source=source)
+                metrics.tier = "MESH_REMOTE"
+                metrics.llm_total_ms = metrics.mark_elapsed_ms(t_start)
+                log.info("%s | mesh_target=%s", metrics.format_summary(), mesh_target)
+                return CoreResponse(text=reply, tier="MESH_REMOTE", metrics=metrics)
+            if mesh_target == "local" and mesh_cmd:
+                cleaned_text = mesh_cmd
 
         # 0.5. Movie voice pack phrase triggers ("Джарвис, папочка вернулся" / "я вернулся" -> "С возвращением, сэр.")
         phrase_match = self.sound_pack.match_phrase(cleaned_text)

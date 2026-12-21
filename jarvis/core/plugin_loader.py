@@ -77,6 +77,8 @@ class PluginRegistry:
             categories.add("memory")
         if any(w in q for w in ("команд", "терминал", "bash", "sudo", "удали", "скрипт", "shell", "консол", "пакет", "установи", "pacman", "yay", "обнови систему", "прочитай файл")):
             categories.add("shell")
+        if any(w in q for w in ("устройств", "пк", "комп", "ноут", "сервер", "mesh", "буфер", "синхрониз", "передай", "удалён", "удален", "qwen", "квен")):
+            categories.add("mesh")
 
         if not categories:
             # Check if it's clearly a pure chat / knowledge question -> send ZERO tool schemas for minimal latency

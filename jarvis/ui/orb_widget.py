@@ -8,12 +8,20 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
-THEME_COLORS = {
-    "cyan": {"primary": (56, 226, 255), "hex": "#38E2FF"},
-    "gold": {"primary": (255, 198, 72), "hex": "#FFC648"},
-    "crimson": {"primary": (255, 76, 94), "hex": "#FF4C5E"},
-    "emerald": {"primary": (54, 240, 168), "hex": "#36F0A8"},
-    "ice": {"primary": (200, 232, 255), "hex": "#C8E8FF"},
+from jarvis.core.theme_manager import HEX_COLOR_RE, PRESETS, hex_to_rgb_tuple, resolve_preset_key
+
+THEME_COLORS: dict[str, dict] = {
+    "mark7": {"primary": (41, 211, 255), "hex": "#29d3ff"},
+    "hulkbuster": {"primary": (255, 181, 71), "hex": "#ffb547"},
+    "stealth": {"primary": (52, 211, 153), "hex": "#34d399"},
+    "violet": {"primary": (180, 122, 255), "hex": "#b47aff"},
+    "crimson": {"primary": (255, 77, 94), "hex": "#ff4d5e"},
+    "frost": {"primary": (139, 233, 255), "hex": "#8be9ff"},
+    # Legacy aliases preserved for backward compatibility
+    "cyan": {"primary": (41, 211, 255), "hex": "#29d3ff"},
+    "gold": {"primary": (255, 181, 71), "hex": "#ffb547"},
+    "emerald": {"primary": (52, 211, 153), "hex": "#34d399"},
+    "ice": {"primary": (139, 233, 255), "hex": "#8be9ff"},
 }
 
 STATE_COLORS = {
@@ -46,13 +54,14 @@ class JarvisOrbWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         self._state = "STANDBY"
-        self._theme = "cyan"
+        self._theme = "mark7"
+        self._custom_primary: tuple[int, int, int] = (41, 211, 255)
         self._wake_active = True
         self._compact = False
         self._phase = 0.0
         self._target_level = 0.0
         self._smooth_level = 0.0
-        self._rgb = [56.0, 226.0, 255.0]
+        self._rgb = [41.0, 211.0, 255.0]
 
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -63,8 +72,18 @@ class JarvisOrbWidget(QWidget):
         self._state = state.upper()
 
     def set_theme(self, theme: str) -> None:
-        if theme in THEME_COLORS:
+        key = resolve_preset_key(theme)
+        if key in PRESETS:
+            self._theme = key
+            self._custom_primary = hex_to_rgb_tuple(PRESETS[key]["accent"])
+        elif theme in THEME_COLORS:
             self._theme = theme
+            self._custom_primary = THEME_COLORS[theme]["primary"]
+
+    def set_accent_hex(self, accent_hex: str) -> None:
+        """Apply ANY unified hex accent color (synced live with PhoneBox & Mesh)."""
+        if accent_hex and HEX_COLOR_RE.match(accent_hex):
+            self._custom_primary = hex_to_rgb_tuple(accent_hex)
 
     def set_wake_active(self, active: bool) -> None:
         self._wake_active = bool(active)
@@ -95,8 +114,8 @@ class JarvisOrbWidget(QWidget):
 
     def _target_rgb(self) -> tuple[int, int, int]:
         if self._state in ("STANDBY", "SPEAKING"):
-            return THEME_COLORS.get(self._theme, THEME_COLORS["cyan"])["primary"]
-        return STATE_COLORS.get(self._state, THEME_COLORS["cyan"]["primary"])
+            return self._custom_primary
+        return STATE_COLORS.get(self._state, self._custom_primary)
 
     def _tick(self) -> None:
         speed = (

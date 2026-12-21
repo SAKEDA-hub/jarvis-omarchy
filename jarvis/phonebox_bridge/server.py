@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PhoneBox HTTP + Voice bridge for J.A.R.V.I.S. on Omarchy Linux."""
+"""PhoneBox HTTP + Voice + Multi-Device Mesh bridge for J.A.R.V.I.S. on Omarchy Linux."""
 
 from __future__ import annotations
 
@@ -30,18 +30,25 @@ from jarvis.bootstrap import setup_environment
 
 setup_environment()
 
-from jarvis.config import load_settings
+from jarvis.config import load_settings, save_settings
 from jarvis.core.engine import JarvisCore
+from jarvis.core.mesh import read_local_clipboard, write_local_clipboard
 from jarvis.core.safety import PendingConfirmation
-from jarvis.logger import setup_logging
-from jarvis.phonebox_bridge.theme_sync import (
+from jarvis.core.theme_manager import (
     ALLOWED_ENVS,
     ALLOWED_PHONEBOX_THEMES,
-    DEFAULT_THEME,
     HEX_COLOR_RE,
-    PHONEBOX_CONFIG,
     PRESETS,
-    derive_palette,
+    THEME_DIR,
+    THEME_FILE,
+    build_theme,
+    load_theme,
+    save_theme,
+    theme_mtime,
+)
+from jarvis.logger import setup_logging
+from jarvis.phonebox_bridge.theme_sync import (
+    PHONEBOX_CONFIG,
     push_theme_to_phonebox,
     read_phonebox_display,
 )
@@ -52,12 +59,11 @@ log = logging.getLogger("jarvis.phonebox")
 HOST = os.environ.get("JARVIS_PHONEBOX_HOST", "0.0.0.0")
 PORT = int(os.environ.get("JARVIS_PHONEBOX_PORT", "8777"))
 PHONEBOX_LOCAL_URL = os.environ.get("PHONEBOX_LOCAL_URL", "http://127.0.0.1:8765")
-TOKEN_DIR = Path.home() / ".config" / "jarvis-phonebox"
+TOKEN_DIR = THEME_DIR
 TOKEN_FILE = TOKEN_DIR / "token"
-THEME_FILE = TOKEN_DIR / "theme.json"
 STATIC_DIR = Path(__file__).resolve().parent
 MAX_CMD_LEN = 4000
-MAX_MESSAGES = 30
+MAX_MESSAGES = 36
 MAX_AUDIO_CACHE = 20
 ALLOWED_AUDIO_MODES = ("phone", "pc", "both", "off")
 WAKE_STRIP_RE = re.compile(
@@ -87,8 +93,11 @@ class JarvisPhoneBoxBridge:
         self.messages: list[dict[str, Any]] = []
         self.audio_cache: OrderedDict[str, bytes] = OrderedDict()
         self.audio_mode: str = "phone"  # phone | pc | both | off
-        self._last_pb_mtime: float = 0.0
-        self.theme: dict[str, str] = self._load_theme()
+        self.target_device: str = core.settings.node.default_target or "local"
+        self._last_pb_mtime: float = PHONEBOX_CONFIG.stat().st_mtime if PHONEBOX_CONFIG.exists() else 0.0
+        self._last_theme_mtime: float = theme_mtime()
+        self._last_db_msg_id: int = 0
+        self.theme: dict[str, Any] = load_theme()
         self.busy: bool = False
         self.current_tool: str = ""
         self._active_tools: list[str] = []
@@ -98,33 +107,81 @@ class JarvisPhoneBoxBridge:
         self.core.on_tool_status = self._on_tool_status
         self.core.safety.register_notifier(self._on_safety_request)
 
-    def _load_theme(self) -> dict[str, str]:
+    async def bootstrap_history(self) -> None:
+        """Seed recent shared messages from SQLite so PhoneBox and Desktop HUD stay aligned."""
         try:
-            import json
+            rows = await self.core.memory.get_recent_messages(limit=12)
+            for r in rows:
+                rid = int(r.get("id", 0))
+                if rid > self._last_db_msg_id:
+                    self._last_db_msg_id = rid
+                role = "user" if r.get("role") == "user" else "jarvis"
+                self.messages.append(
+                    {
+                        "id": f"db-{rid}",
+                        "role": role,
+                        "text": str(r.get("content", "")),
+                        "source": str(r.get("source", "desktop")),
+                        "node": self.core.settings.node.name,
+                        "tier": "",
+                        "tools": [],
+                        "status": "done",
+                        "has_audio": False,
+                        "ts": time.time(),
+                    }
+                )
+            self.messages = self.messages[-MAX_MESSAGES:]
+        except Exception as exc:
+            log.debug("History seed skipped: %s", exc)
 
-            if THEME_FILE.exists():
-                raw = json.loads(THEME_FILE.read_text(encoding="utf-8"))
-                merged = dict(DEFAULT_THEME)
-                for k in DEFAULT_THEME:
-                    if isinstance(raw.get(k), str):
-                        merged[k] = raw[k]
-                if merged["env"] in ALLOWED_ENVS and HEX_COLOR_RE.match(merged["accent"]):
-                    return merged
+    async def _sync_external_messages(self) -> None:
+        """Pull new Desktop/Voice/Telegram messages from shared SQLite DB into PhoneBox feed."""
+        if self.busy:
+            return
+        try:
+            rows = await self.core.memory.get_recent_messages(limit=8)
+            for r in rows:
+                rid = int(r.get("id", 0))
+                if rid <= self._last_db_msg_id:
+                    continue
+                self._last_db_msg_id = rid
+                src = str(r.get("source", ""))
+                if src.startswith("phonebox") or src.startswith("mesh:"):
+                    continue
+                role = "user" if r.get("role") == "user" else "jarvis"
+                self.messages.append(
+                    {
+                        "id": f"db-{rid}",
+                        "role": role,
+                        "text": str(r.get("content", "")),
+                        "source": src or "desktop",
+                        "node": self.core.settings.node.name,
+                        "tier": "",
+                        "tools": [],
+                        "status": "done",
+                        "has_audio": False,
+                        "ts": time.time(),
+                    }
+                )
+            self.messages = self.messages[-MAX_MESSAGES:]
         except Exception:
             pass
-        return dict(DEFAULT_THEME)
 
-    def _save_theme(self) -> None:
+    def _sync_theme_files(self) -> None:
+        """Keep theme in two-way sync with Desktop HUD (theme.json) and PhoneBox Settings (config.json)."""
+        # 1. Check shared theme.json (updated by Desktop HUD or Mesh peer)
         try:
-            import json
-
-            TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-            THEME_FILE.write_text(json.dumps(self.theme, indent=2), encoding="utf-8")
+            t_mt = theme_mtime()
+            if t_mt > self._last_theme_mtime:
+                self._last_theme_mtime = t_mt
+                loaded = load_theme()
+                if loaded.get("accent") != self.theme.get("accent") or loaded.get("env") != self.theme.get("env") or loaded.get("preset") != self.theme.get("preset") or loaded.get("pb_theme") != self.theme.get("pb_theme"):
+                    self.theme = loaded
+                    return
         except Exception:
             pass
 
-    def _sync_from_phonebox(self) -> None:
-        """If the user changed display.theme or display.accent in PhoneBox Settings, adapt Jarvis to match."""
+        # 2. Check PhoneBox Settings config.json (if user edited accent/theme in PhoneBox native UI)
         try:
             if not PHONEBOX_CONFIG.exists():
                 return
@@ -136,12 +193,15 @@ class JarvisPhoneBoxBridge:
             if not info:
                 return
             pb_theme, accent = info
-            if pb_theme != self.theme.get("pb_theme") or accent.lower() != self.theme.get("accent", "").lower():
-                self.theme["pb_theme"] = pb_theme
-                self.theme["accent"] = accent
-                self.theme["preset"] = "custom"
-                self.theme.update(derive_palette(accent))
-                self._save_theme()
+            if pb_theme != self.theme.get("pb_theme") or accent.lower() != str(self.theme.get("accent", "")).lower():
+                self.theme = save_theme(
+                    build_theme(
+                        {"preset": "custom", "pb_theme": pb_theme, "accent": accent},
+                        base=self.theme,
+                        source="phonebox_settings",
+                    )
+                )
+                self._last_theme_mtime = theme_mtime()
         except Exception:
             pass
 
@@ -241,7 +301,14 @@ class JarvisPhoneBoxBridge:
     def _is_authorized(self, request: web.Request) -> bool:
         auth = request.headers.get("Authorization", "")
         provided = auth[7:].strip() if auth.startswith("Bearer ") else request.query.get("token", "")
-        return bool(provided) and hmac.compare_digest(provided, self.token)
+        if not provided:
+            return False
+        if hmac.compare_digest(provided, self.token):
+            return True
+        mesh_tok = (self.core.settings.mesh_token or "").strip()
+        if mesh_tok and hmac.compare_digest(provided, mesh_tok):
+            return True
+        return False
 
     def _pending_list(self) -> list[dict[str, str]]:
         return [
@@ -258,14 +325,47 @@ class JarvisPhoneBoxBridge:
         stripped = WAKE_STRIP_RE.sub("", text.strip()).strip()
         return stripped or text.strip()
 
-    async def _execute_and_record(self, text: str, *, source: str = "phonebox") -> dict[str, Any]:
+    async def _execute_and_record(
+        self,
+        text: str,
+        *,
+        source: str = "phonebox",
+        target: str | None = None,
+    ) -> dict[str, Any]:
         cleaned = self._clean_spoken_text(text)
+        effective_target = (target or self.target_device or "local").strip().lower()
         msg_id = uuid.uuid4().hex[:10]
-        user_msg = {"id": msg_id + "-u", "role": "user", "text": cleaned, "ts": time.time()}
+
+        # If target is local, still allow natural-language prefix ("на компе открой стим")
+        if effective_target in ("local", "", self.core.settings.node.id.lower()):
+            nl_target, nl_cmd = self.core.mesh.extract_target_device(cleaned)
+            if nl_target and nl_target != "local":
+                effective_target = nl_target
+                cleaned = nl_cmd
+            elif nl_target == "local" and nl_cmd:
+                cleaned = nl_cmd
+
+        peer = None if effective_target in ("local", "all", self.core.settings.node.id.lower()) else self.core.mesh.resolve_peer(effective_target)
+        target_label = (
+            "Все устройства"
+            if effective_target == "all"
+            else (peer.name if peer is not None else self.core.settings.node.name)
+        )
+
+        user_msg = {
+            "id": msg_id + "-u",
+            "role": "user",
+            "text": cleaned,
+            "source": source,
+            "node": target_label,
+            "ts": time.time(),
+        }
         bot_msg: dict[str, Any] = {
             "id": msg_id,
             "role": "jarvis",
             "text": "",
+            "source": source,
+            "node": target_label,
             "tier": "",
             "tools": [],
             "status": "running",
@@ -280,32 +380,45 @@ class JarvisPhoneBoxBridge:
             self.current_tool = ""
             self._active_tools = []
             try:
-                def on_chunk(delta: str) -> None:
-                    bot_msg["text"] += delta
-                    bot_msg["tools"] = list(self._active_tools)
+                # Route to remote peer or broadcast to all peers if requested
+                if effective_target == "all" or peer is not None:
+                    self.current_tool = f"mesh:{target_label}"
+                    res = await self.core.mesh.dispatch_command(effective_target, cleaned, source=source)
+                    if res.get("ok"):
+                        bot_msg["text"] = str(res.get("reply") or "Выполнено, сэр.")
+                        bot_msg["tier"] = str(res.get("tier") or "MESH")
+                        bot_msg["tools"] = list(res.get("tools") or [f"mesh:{target_label}"])
+                        bot_msg["has_audio"] = await self._prepare_audio(msg_id, bot_msg["text"])
+                        bot_msg["status"] = "done"
+                    else:
+                        bot_msg["text"] = str(res.get("error") or f"Не удалось связаться с {target_label}.")
+                        bot_msg["status"] = "error"
+                else:
+                    def on_chunk(delta: str) -> None:
+                        bot_msg["text"] += delta
+                        bot_msg["tools"] = list(self._active_tools)
 
-                resp = await self.core.handle_input(
-                    cleaned,
-                    source=source,
-                    channel="voice",
-                    on_text_chunk=on_chunk,
-                )
-                if resp.text and not bot_msg["text"].strip():
-                    bot_msg["text"] = resp.text
-                # Ensure Jarvis keeps his signature persona ("сэр") just like on PC
-                final_text = bot_msg["text"].strip()
-                if final_text and self.core.settings.assistant.use_sir:
-                    title = self.core.settings.assistant.user_title.strip()
-                    if title and title.lower() not in final_text.lower():
-                        final_text = final_text.rstrip(".") + f", {title}."
-                        bot_msg["text"] = final_text
-                bot_msg["tier"] = resp.tier
-                bot_msg["tools"] = list(self._active_tools)
-                clip = resp.sound_clip or self.core.sound_pack.pick_for_tools(self._active_tools, cleaned)
-                if clip is not None:
-                    bot_msg["clip"] = clip.stem
-                bot_msg["has_audio"] = await self._prepare_audio(msg_id, bot_msg["text"], clip_path=clip)
-                bot_msg["status"] = "done"
+                    resp = await self.core.handle_input(
+                        cleaned,
+                        source=source,
+                        channel="voice",
+                        on_text_chunk=on_chunk,
+                    )
+                    if resp.text and not bot_msg["text"].strip():
+                        bot_msg["text"] = resp.text
+                    final_text = bot_msg["text"].strip()
+                    if final_text and self.core.settings.assistant.use_sir:
+                        title = self.core.settings.assistant.user_title.strip()
+                        if title and title.lower() not in final_text.lower():
+                            final_text = final_text.rstrip(".") + f", {title}."
+                            bot_msg["text"] = final_text
+                    bot_msg["tier"] = resp.tier
+                    bot_msg["tools"] = list(self._active_tools)
+                    clip = resp.sound_clip or self.core.sound_pack.pick_for_tools(self._active_tools, cleaned)
+                    if clip is not None:
+                        bot_msg["clip"] = clip.stem
+                    bot_msg["has_audio"] = await self._prepare_audio(msg_id, bot_msg["text"], clip_path=clip)
+                    bot_msg["status"] = "done"
             except Exception as exc:
                 log.exception("PhoneBox command failed")
                 bot_msg["text"] = f"Ошибка: {exc}"
@@ -315,8 +428,17 @@ class JarvisPhoneBoxBridge:
                 self.current_tool = ""
         return bot_msg
 
+    # ── Core PhoneBox Endpoints ───────────────────────────────────────────
+
     async def handle_health(self, _request: web.Request) -> web.Response:
-        return web.json_response({"ok": True})
+        return web.json_response(
+            {
+                "ok": True,
+                "node_id": self.core.settings.node.id,
+                "node_name": self.core.settings.node.name,
+                "llm": self.core.llm.get_status()["badge"],
+            }
+        )
 
     async def handle_index(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
@@ -332,18 +454,61 @@ class JarvisPhoneBoxBridge:
     async def handle_state(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
-        self._sync_from_phonebox()
+        self._sync_theme_files()
+        await self._sync_external_messages()
+        llm_status = self.core.llm.get_status()
+        nodes = await self.core.mesh.list_nodes(llm_status=llm_status, theme=self.theme)
         return web.json_response(
             {
                 "busy": self.busy,
                 "current_tool": self.current_tool,
                 "audio_mode": self.audio_mode,
+                "target_device": self.target_device,
                 "theme": self.theme,
+                "presets": PRESETS,
+                "llm": llm_status,
+                "node": nodes[0] if nodes else {},
+                "nodes": nodes,
                 "pending": self._pending_list(),
                 "messages": self.messages[-MAX_MESSAGES:],
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    async def _apply_and_sync_theme(
+        self,
+        body: dict[str, Any],
+        *,
+        source: str = "phonebox",
+        propagate: bool = True,
+    ) -> tuple[dict[str, Any], bool, list[str]]:
+        if "pb_theme" in body and str(body["pb_theme"]) not in ALLOWED_PHONEBOX_THEMES:
+            raise ValueError("Invalid PhoneBox theme")
+        if "accent" in body and not HEX_COLOR_RE.match(str(body["accent"])):
+            raise ValueError("Invalid accent color")
+        if "env" in body and str(body["env"]) not in ALLOWED_ENVS:
+            raise ValueError("Invalid environment")
+
+        next_theme = build_theme(body, base=self.theme, source=source)
+        self.theme = save_theme(next_theme)
+        self._last_theme_mtime = theme_mtime()
+
+        synced = False
+        try:
+            synced = await asyncio.to_thread(push_theme_to_phonebox, self.theme)
+            if PHONEBOX_CONFIG.exists():
+                self._last_pb_mtime = PHONEBOX_CONFIG.stat().st_mtime
+        except Exception as exc:
+            log.warning("Failed to push theme to PhoneBox: %s", exc)
+
+        mesh_synced: list[str] = []
+        if propagate:
+            try:
+                mesh_synced = await self.core.mesh.broadcast_theme(self.theme)
+            except Exception as exc:
+                log.debug("Mesh theme broadcast skipped: %s", exc)
+
+        return self.theme, synced, mesh_synced
 
     async def handle_theme(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
@@ -352,51 +517,24 @@ class JarvisPhoneBoxBridge:
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("JSON object expected")
-        except Exception as exc:
-            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
-
-        preset = str(body.get("preset", self.theme.get("preset", "custom")))
-        next_theme = dict(self.theme)
-        if preset in PRESETS:
-            pr = PRESETS[preset]
-            next_theme.update(
-                {
-                    "preset": preset,
-                    "pb_theme": pr["pb_theme"],
-                    "accent": pr["accent"],
-                    "env": pr["env"],
-                }
+            theme, synced, mesh_synced = await self._apply_and_sync_theme(
+                body,
+                source=str(body.get("source") or "phonebox"),
+                propagate=bool(body.get("propagate", True)),
             )
-        else:
-            next_theme["preset"] = "custom"
-
-        if "pb_theme" in body:
-            pbt = str(body["pb_theme"])
-            if pbt not in ALLOWED_PHONEBOX_THEMES:
-                return web.json_response({"error": "Invalid PhoneBox theme"}, status=400)
-            next_theme["pb_theme"] = pbt
-        if "accent" in body:
-            acc = str(body["accent"])
-            if not HEX_COLOR_RE.match(acc):
-                return web.json_response({"error": "Invalid accent color"}, status=400)
-            next_theme["accent"] = acc
-        if "env" in body:
-            env = str(body["env"])
-            if env not in ALLOWED_ENVS:
-                return web.json_response({"error": "Invalid environment"}, status=400)
-            next_theme["env"] = env
-
-        next_theme.update(derive_palette(next_theme["accent"]))
-        self.theme = next_theme
-        self._save_theme()
-        synced = False
-        try:
-            synced = await asyncio.to_thread(push_theme_to_phonebox, self.theme)
-            if PHONEBOX_CONFIG.exists():
-                self._last_pb_mtime = PHONEBOX_CONFIG.stat().st_mtime
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:
-            log.warning("Failed to push theme to PhoneBox: %s", exc)
-        return web.json_response({"ok": True, "theme": self.theme, "phonebox_synced": synced})
+            return web.json_response({"error": f"Theme update failed: {exc}"}, status=500)
+
+        return web.json_response(
+            {
+                "ok": True,
+                "theme": theme,
+                "phonebox_synced": synced,
+                "mesh_synced": mesh_synced,
+            }
+        )
 
     async def handle_audio(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
@@ -424,6 +562,20 @@ class JarvisPhoneBoxBridge:
         self.audio_mode = mode
         return web.json_response({"ok": True, "audio_mode": self.audio_mode})
 
+    async def handle_target(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            target = str(body.get("target", "local")).strip().lower() or "local"
+        except Exception:
+            return web.json_response({"error": "Bad request"}, status=400)
+        if target not in ("local", "all", self.core.settings.node.id.lower()):
+            if self.core.mesh.resolve_peer(target) is None:
+                return web.json_response({"error": f"Устройство '{target}' не найдено"}, status=404)
+        self.target_device = target
+        return web.json_response({"ok": True, "target_device": self.target_device})
+
     async def handle_command(self, request: web.Request) -> web.Response:
         if not self._is_authorized(request):
             return web.json_response({"error": "Unauthorized"}, status=401)
@@ -435,6 +587,7 @@ class JarvisPhoneBoxBridge:
             return web.json_response({"error": f"Bad request: {exc}"}, status=400)
 
         text = str(body.get("text", "")).strip()
+        target = body.get("target")
         if not text:
             return web.json_response({"error": "Команда не может быть пустой"}, status=400)
         if len(text) > MAX_CMD_LEN:
@@ -446,7 +599,13 @@ class JarvisPhoneBoxBridge:
                 return web.json_response({"ok": True, "safety_resolved": True, "approved": approved})
             return web.json_response({"error": "Джарвис уже выполняет предыдущую команду"}, status=409)
 
-        asyncio.create_task(self._execute_and_record(text, source="phonebox"))
+        asyncio.create_task(
+            self._execute_and_record(
+                text,
+                source="phonebox",
+                target=str(target) if target else None,
+            )
+        )
         return web.json_response({"ok": True})
 
     async def handle_ha_conversation(self, request: web.Request) -> web.Response:
@@ -509,6 +668,228 @@ class JarvisPhoneBoxBridge:
             self.audio_cache.clear()
         return web.json_response({"ok": True})
 
+    # ── Multi-Device Mesh & Local Qwen 4 API Endpoints ────────────────────
+
+    async def handle_mesh_info(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        self._sync_theme_files()
+        return web.json_response(
+            self.core.mesh.local_node_info(
+                llm_status=self.core.llm.get_status(),
+                theme=self.theme,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_mesh_nodes(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        refresh = request.query.get("refresh", "0") in ("1", "true", "yes")
+        nodes = await self.core.mesh.list_nodes(
+            force_refresh=refresh,
+            llm_status=self.core.llm.get_status(),
+            theme=self.theme,
+        )
+        return web.json_response({"ok": True, "nodes": nodes}, headers={"Cache-Control": "no-store"})
+
+    async def handle_mesh_command(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        text = str(body.get("text", "")).strip()
+        target = str(body.get("target", "local")).strip().lower() or "local"
+        src = str(body.get("source", "mesh:remote"))
+        if not text:
+            return web.json_response({"error": "Empty command"}, status=400)
+        if len(text) > MAX_CMD_LEN:
+            return web.json_response({"error": "Command too long"}, status=400)
+
+        if target not in ("local", self.core.settings.node.id.lower()):
+            res = await self.core.mesh.dispatch_command(target, text, source=src)
+            status = 200 if res.get("ok") else 502
+            return web.json_response(res, status=status)
+
+        bot_msg = await self._execute_and_record(text, source=src, target="local")
+        return web.json_response(
+            {
+                "ok": bot_msg.get("status") == "done",
+                "node_id": self.core.settings.node.id,
+                "node_name": self.core.settings.node.name,
+                "reply": bot_msg.get("text", ""),
+                "tier": bot_msg.get("tier", ""),
+                "tools": bot_msg.get("tools", []),
+            }
+        )
+
+    async def handle_mesh_theme(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+            theme_payload = body.get("theme") if isinstance(body.get("theme"), dict) else body
+            propagate = bool(body.get("propagate", False))
+            origin = str(body.get("origin_node") or "mesh")
+            theme, synced, mesh_synced = await self._apply_and_sync_theme(
+                theme_payload,
+                source=f"mesh:{origin}",
+                propagate=propagate,
+            )
+            return web.json_response(
+                {"ok": True, "theme": theme, "phonebox_synced": synced, "mesh_synced": mesh_synced}
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_mesh_peers(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        action = str(body.get("action", "upsert")).strip().lower()
+        if action == "remove":
+            peer_id = str(body.get("id", "")).strip()
+            removed = self.core.mesh.remove_peer(peer_id)
+            if self.target_device == peer_id.lower():
+                self.target_device = "local"
+            nodes = await self.core.mesh.list_nodes(force_refresh=True, llm_status=self.core.llm.get_status(), theme=self.theme)
+            return web.json_response({"ok": removed, "nodes": nodes})
+
+        peer_id = str(body.get("id", "")).strip() or "pc"
+        name = str(body.get("name", "")).strip() or "Основной ПК"
+        url = str(body.get("url", "")).strip()
+        if not url:
+            return web.json_response({"error": "Укажите URL узла (например http://192.168.1.50:8777)"}, status=400)
+        aliases_raw = body.get("aliases")
+        if isinstance(aliases_raw, str):
+            aliases = [x.strip() for x in aliases_raw.split(",") if x.strip()]
+        elif isinstance(aliases_raw, list):
+            aliases = [str(x).strip() for x in aliases_raw if str(x).strip()]
+        else:
+            aliases = ["пк", "комп", "компьютер", "pc"] if peer_id.lower() == "pc" else []
+
+        caps_raw = body.get("capabilities")
+        caps = [str(x).strip() for x in caps_raw] if isinstance(caps_raw, list) else ["desktop_control", "qwen4"]
+        token_env = str(body.get("token_env", "")).strip()
+        peer = self.core.mesh.upsert_peer(
+            peer_id=peer_id,
+            name=name,
+            url=url,
+            aliases=aliases,
+            capabilities=caps,
+            token_env=token_env,
+            enabled=bool(body.get("enabled", True)),
+        )
+        nodes = await self.core.mesh.list_nodes(force_refresh=True, llm_status=self.core.llm.get_status(), theme=self.theme)
+        return web.json_response({"ok": True, "peer": peer.model_dump(), "nodes": nodes})
+
+    async def handle_mesh_clipboard_get(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        text = await asyncio.to_thread(read_local_clipboard)
+        return web.json_response({"ok": True, "text": text, "node_id": self.core.settings.node.id})
+
+    async def handle_mesh_clipboard_post(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            text = str(body.get("text", ""))
+        except Exception:
+            return web.json_response({"error": "Bad request"}, status=400)
+        ok = await asyncio.to_thread(write_local_clipboard, text)
+        return web.json_response({"ok": ok, "length": len(text)})
+
+    async def handle_mesh_memory_sync(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        kind = str(body.get("kind", "note")).strip().lower()
+        if kind == "fact":
+            key = str(body.get("key", "")).strip()
+            val = str(body.get("value", "")).strip()
+            if not key:
+                return web.json_response({"error": "key required"}, status=400)
+            await self.core.memory.set_fact(key, val)
+            return web.json_response({"ok": True, "kind": "fact"})
+
+        title = str(body.get("title", "")).strip() or "Синхронизированная заметка"
+        content = str(body.get("content", "")).strip()
+        tags = str(body.get("tags", "")).strip()
+        if not content:
+            return web.json_response({"error": "content required"}, status=400)
+        note_id = await self.core.memory.save_note(title=title, content=content, tags=tags)
+        return web.json_response({"ok": True, "kind": "note", "note_id": note_id})
+
+    async def handle_llm_config(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+        except Exception as exc:
+            return web.json_response({"error": f"Bad request: {exc}"}, status=400)
+
+        cfg = self.core.settings.local_llm
+        if "enabled" in body:
+            cfg.enabled = bool(body["enabled"])
+        if "base_url" in body:
+            cfg.base_url = str(body["base_url"]).strip()
+        if "model" in body and str(body["model"]).strip():
+            cfg.model = str(body["model"]).strip()
+        if "vision_model" in body:
+            cfg.vision_model = str(body["vision_model"]).strip()
+        if "provider_name" in body and str(body["provider_name"]).strip():
+            cfg.provider_name = str(body["provider_name"]).strip()
+        if "fallback_to_cloud" in body:
+            cfg.fallback_to_cloud = bool(body["fallback_to_cloud"])
+
+        save_settings(self.core.settings)
+        self.core.apply_settings_update()
+        return web.json_response({"ok": True, "llm": self.core.llm.get_status()})
+
+    async def handle_llm_test(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        base_url = None
+        try:
+            if request.can_read_body:
+                body = await request.json()
+                if isinstance(body, dict) and body.get("base_url"):
+                    base_url = str(body["base_url"]).strip()
+        except Exception:
+            pass
+        ok, ms, detail, models = await self.core.llm.ping_local_llm(base_url_override=base_url)
+        return web.json_response(
+            {
+                "ok": ok,
+                "latency_ms": ms,
+                "detail": detail,
+                "models": models,
+                "llm": self.core.llm.get_status(),
+            }
+        )
+
     def create_app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/health", self.handle_health)
@@ -517,11 +898,23 @@ class JarvisPhoneBoxBridge:
         app.router.add_get("/api/state", self.handle_state)
         app.router.add_get("/api/audio/{msg_id}", self.handle_audio)
         app.router.add_post("/api/audio-mode", self.handle_audio_mode)
+        app.router.add_post("/api/target", self.handle_target)
         app.router.add_post("/api/theme", self.handle_theme)
         app.router.add_post("/api/command", self.handle_command)
         app.router.add_post("/api/conversation/process", self.handle_ha_conversation)
         app.router.add_post("/api/confirm", self.handle_confirm)
         app.router.add_post("/api/clear", self.handle_clear)
+        # Multi-device Mesh & Local Qwen 4 routes
+        app.router.add_get("/api/mesh/info", self.handle_mesh_info)
+        app.router.add_get("/api/mesh/nodes", self.handle_mesh_nodes)
+        app.router.add_post("/api/mesh/command", self.handle_mesh_command)
+        app.router.add_post("/api/mesh/theme", self.handle_mesh_theme)
+        app.router.add_post("/api/mesh/peers", self.handle_mesh_peers)
+        app.router.add_get("/api/mesh/clipboard", self.handle_mesh_clipboard_get)
+        app.router.add_post("/api/mesh/clipboard", self.handle_mesh_clipboard_post)
+        app.router.add_post("/api/mesh/memory/sync", self.handle_mesh_memory_sync)
+        app.router.add_post("/api/llm/config", self.handle_llm_config)
+        app.router.add_post("/api/llm/test", self.handle_llm_test)
         return app
 
 
@@ -537,6 +930,7 @@ async def run_server() -> None:
 
     token = load_or_create_token()
     bridge = JarvisPhoneBoxBridge(core, tts, token)
+    await bridge.bootstrap_history()
     bridge._http_client = ClientSession()
 
     app = bridge.create_app()
@@ -544,7 +938,12 @@ async def run_server() -> None:
     await runner.setup()
     site = web.TCPSite(runner, HOST, PORT)
     await site.start()
-    log.info("J.A.R.V.I.S. PhoneBox voice bridge listening on http://%s:%d", HOST, PORT)
+    log.info(
+        "J.A.R.V.I.S. PhoneBox + Mesh bridge [%s] listening on http://%s:%d",
+        settings.node.id,
+        HOST,
+        PORT,
+    )
 
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()

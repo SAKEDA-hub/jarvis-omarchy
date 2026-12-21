@@ -1,0 +1,251 @@
+"""End-to-end verification tests for unified Stark Theme, Local Qwen 4 API, Mesh & PhoneBox bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from aiohttp import web
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from jarvis.config import LocalLLMConfig, NodeMeshConfig, PeerNodeConfig, Settings, load_settings, save_settings
+from jarvis.core.llm import LLMClient
+from jarvis.core.mesh import MeshManager
+from jarvis.core.theme_manager import PRESETS, build_theme, derive_palette, resolve_preset_key
+
+
+def test_theme_manager() -> None:
+    assert resolve_preset_key("cyan") == "mark7"
+    assert resolve_preset_key("gold") == "hulkbuster"
+    assert resolve_preset_key("emerald") == "stealth"
+    assert resolve_preset_key("ice") == "frost"
+
+    for key, pr in PRESETS.items():
+        th = build_theme({"preset": key})
+        assert th["preset"] == key
+        assert th["accent"] == pr["accent"].lower()
+        assert th["env"] == pr["env"]
+        assert th["bg"].startswith("#") and len(th["bg"]) == 7
+
+    custom = build_theme({"preset": "custom", "accent": "#ff8800", "env": "radar"})
+    assert custom["accent"] == "#ff8800"
+    assert custom["env"] == "radar"
+    pal = derive_palette("#ff8800")
+    assert all(pal[k].startswith("#") for k in ("bg", "card_bg", "ice", "muted"))
+    print("✓ theme_manager passed")
+
+
+def test_config_no_secrets_saved() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "config.yaml"
+        s = Settings(
+            gemini_api_key="AIzaFakeSecretKey12345",
+            groq_api_key="gsk_FakeSecretKey12345",
+            local_llm_api_key="sk-local-secret-12345",
+            mesh_token="mesh-secret-token-12345",
+        )
+        save_settings(s, cfg_path)
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert "AIzaFakeSecretKey12345" not in raw
+        assert "gsk_FakeSecretKey12345" not in raw
+        assert "sk-local-secret-12345" not in raw
+        assert "mesh-secret-token-12345" not in raw
+        loaded = load_settings(cfg_path, env_path=Path(td) / "nonexistent.env")
+        assert loaded.ui.chat_open_by_default is False
+        assert loaded.local_llm.fallback_to_cloud is True
+    print("✓ config_no_secrets_saved passed")
+
+
+async def test_local_qwen_streaming_and_tool_calls() -> None:
+    async def handle_models(_req: web.Request) -> web.Response:
+        return web.json_response({"data": [{"id": "qwen4-32b"}, {"id": "qwen4-vl"}]})
+
+    async def handle_chat(req: web.Request) -> web.StreamResponse:
+        body = await req.json()
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(req)
+
+        if body.get("tools"):
+            chunks = [
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "system_status", "arguments": "{}"}}]}}]},
+            ]
+        else:
+            chunks = [
+                {"choices": [{"delta": {"content": "<think>скрытые рассуждения</think>Системы "}}]},
+                {"choices": [{"delta": {"content": "в норме, сэр."}}]},
+            ]
+        for ch in chunks:
+            await resp.write(f"data: {json.dumps(ch, ensure_ascii=False)}\n\n".encode("utf-8"))
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/v1/models", handle_models)
+    app.router.add_post("/v1/chat/completions", handle_chat)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        s = Settings(
+            local_llm=LocalLLMConfig(
+                enabled=True,
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="qwen4-32b",
+                fallback_to_cloud=True,
+                disable_thinking=True,
+            )
+        )
+        llm = LLMClient(s)
+
+        ok, ms, detail, models = await llm.ping_local_llm()
+        assert ok and "qwen4-32b" in models and ms >= 0
+
+        # 1. Text streaming with <think> stripped
+        text_parts: list[str] = []
+        async for ev in llm.stream_turn(
+            tier="T1_FAST",
+            system_prompt="You are Jarvis",
+            messages=[{"role": "user", "content": "Привет"}],
+            tools=None,
+        ):
+            if ev.kind == "text":
+                text_parts.append(ev.text)
+        joined = "".join(text_parts)
+        assert "скрытые" not in joined
+        assert joined == "Системы в норме, сэр.", f"Unexpected text: {joined!r}"
+
+        # 2. Tool call streaming
+        calls = []
+        async for ev in llm.stream_turn(
+            tier="T1_FAST",
+            system_prompt="You are Jarvis",
+            messages=[{"role": "user", "content": "Статус"}],
+            tools=[{"type": "function", "function": {"name": "system_status", "description": "status", "parameters": {"type": "object", "properties": {}}}}],
+        ):
+            if ev.kind == "tool_calls":
+                calls.extend(ev.tool_calls)
+        assert len(calls) == 1 and calls[0].name == "system_status"
+        assert llm.get_status()["mode"] == "local"
+    finally:
+        await runner.cleanup()
+
+    # 3. Unreachable local Qwen sets cooldown without hanging
+    s_down = Settings(
+        local_llm=LocalLLMConfig(
+            enabled=True,
+            base_url="http://127.0.0.1:1/v1",
+            model="qwen4",
+            connect_timeout_sec=0.5,
+            health_ttl_sec=15.0,
+            fallback_to_cloud=True,
+        )
+    )
+    llm_down = LLMClient(s_down)
+    ok_d, _, _, _ = await llm_down.ping_local_llm()
+    assert not ok_d
+    assert llm_down.get_status()["local_cooldown"] is True
+    assert llm_down.get_status()["mode"] == "fallback"
+    print("✓ local_qwen_streaming_and_tool_calls passed")
+
+
+async def test_mesh_routing_and_theme_broadcast() -> None:
+    received_themes: list[dict] = []
+    received_cmds: list[str] = []
+
+    async def handle_info(req: web.Request) -> web.Response:
+        assert req.headers.get("Authorization") == "Bearer test-mesh-token"
+        return web.json_response(
+            {
+                "id": "pc",
+                "name": "Основной ПК",
+                "role": "node",
+                "hostname": "omarchy-pc",
+                "telemetry": {"cpu_pct": 12.0, "ram_used_gb": 8.0, "ram_total_gb": 64.0},
+                "llm": {"mode": "local", "badge": "Qwen 4 Local"},
+            }
+        )
+
+    async def handle_cmd(req: web.Request) -> web.Response:
+        body = await req.json()
+        received_cmds.append(body["text"])
+        return web.json_response({"ok": True, "reply": "Запускаю Steam на ПК, сэр.", "tier": "T0_INSTANT", "tools": ["open_application"]})
+
+    async def handle_theme(req: web.Request) -> web.Response:
+        body = await req.json()
+        assert body.get("propagate") is False
+        received_themes.append(body["theme"])
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_get("/api/mesh/info", handle_info)
+    app.router.add_post("/api/mesh/command", handle_cmd)
+    app.router.add_post("/api/mesh/theme", handle_theme)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        # 1. With NO peers configured, "на компе открой стим" stays local (does not break!)
+        s_solo = Settings()
+        solo_mesh = MeshManager(s_solo)
+        assert solo_mesh.extract_target_device("на компе открой стим") == (None, "на компе открой стим")
+
+        # 2. With PC peer configured, natural-language routing & dispatch work
+        s_mesh = Settings(
+            mesh_token="test-mesh-token",
+            node=NodeMeshConfig(
+                id="laptop",
+                name="Ноутбук",
+                peers=[
+                    PeerNodeConfig(
+                        id="pc",
+                        name="Основной ПК",
+                        url=f"http://127.0.0.1:{port}",
+                        aliases=["пк", "комп", "компьютер", "pc"],
+                    )
+                ],
+            ),
+        )
+        mesh = MeshManager(s_mesh)
+        assert mesh.extract_target_device("на компе открой стим") == ("pc", "открой стим")
+        assert mesh.extract_target_device("на ноутбуке сделай скриншот") == ("local", "сделай скриншот")
+        assert mesh.extract_target_device("на всех устройствах поставь на паузу") == ("all", "поставь на паузу")
+
+        nodes = await mesh.list_nodes(force_refresh=True)
+        assert len(nodes) == 2
+        assert nodes[1]["id"] == "pc" and nodes[1]["online"] is True
+
+        res = await mesh.dispatch_command("комп", "открой стим", source="phonebox")
+        assert res["ok"] is True and "Steam" in res["reply"]
+        assert received_cmds == ["открой стим"]
+
+        synced = await mesh.broadcast_theme(build_theme({"preset": "hulkbuster"}))
+        assert synced == ["pc"]
+        assert len(received_themes) == 1 and received_themes[0]["preset"] == "hulkbuster"
+    finally:
+        await runner.cleanup()
+    print("✓ mesh_routing_and_theme_broadcast passed")
+
+
+async def main() -> None:
+    test_theme_manager()
+    test_config_no_secrets_saved()
+    await test_local_qwen_streaming_and_tool_calls()
+    await test_mesh_routing_and_theme_broadcast()
+    print("\nALL UNIFIED SYSTEM TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

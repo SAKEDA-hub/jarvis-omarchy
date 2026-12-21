@@ -42,6 +42,17 @@ def parse_optional_int(value: str | None) -> int | None:
     return None
 
 
+def parse_optional_bool(value: str | None) -> bool | None:
+    if value is None:
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
 class AssistantConfig(BaseModel):
     name: str = "Д.Ж.А.Р.В.И.С."
     language: str = "ru"
@@ -49,21 +60,37 @@ class AssistantConfig(BaseModel):
     user_title: str = "сэр"
     wake_words: list[str] = Field(default_factory=lambda: ["джарвис", "jarvis"])
     require_wake_word: bool = True
-    conversation_window_sec: int = 12
+    conversation_window_sec: int = 8
     wake_reply: str = "Слушаю, сэр."
     max_history_messages: int = 8
     max_tool_steps: int = 10
 
 
 class UIConfig(BaseModel):
-    theme: Literal["cyan", "gold", "crimson", "emerald", "ice"] = "cyan"
+    theme: str = "mark7"
     opacity: int = 94
     always_on_top: bool = False
     target_fps: int = 30
+    chat_open_by_default: bool = False
+
+
+class LocalLLMConfig(BaseModel):
+    """OpenAI-compatible local LLM endpoint (e.g., Qwen 4 on Omarchy PC via Ollama/vLLM/llama.cpp)."""
+
+    enabled: bool = False
+    provider_name: str = "Qwen 4 Local"
+    base_url: str = ""
+    model: str = "qwen4"
+    vision_model: str = ""
+    timeout_sec: float = 45.0
+    connect_timeout_sec: float = 2.0
+    health_ttl_sec: float = 15.0
+    fallback_to_cloud: bool = True
+    disable_thinking: bool = True
 
 
 class LLMConfig(BaseModel):
-    tier1_provider: Literal["groq", "gemini"] = "groq"
+    tier1_provider: Literal["local", "groq", "gemini"] = "gemini"
     groq_fast_model: str = "openai/gpt-oss-120b"
     groq_router_model: str = "openai/gpt-oss-120b"
     gemini_fast_model: str = "gemini-3.5-flash-lite"
@@ -73,15 +100,40 @@ class LLMConfig(BaseModel):
     temperature: float = 0.25
 
 
+class PeerNodeConfig(BaseModel):
+    """Remote J.A.R.V.I.S. node (e.g. desktop Omarchy PC or secondary laptop)."""
+
+    id: str
+    name: str
+    url: str
+    token_env: str = ""
+    aliases: list[str] = Field(default_factory=list)
+    capabilities: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+
+class NodeMeshConfig(BaseModel):
+    """Multi-device J.A.R.V.I.S. mesh identity and peer registry."""
+
+    id: str = "laptop"
+    name: str = "Ноутбук"
+    role: Literal["hub", "node"] = "hub"
+    port: int = 8777
+    default_target: str = "local"
+    sync_theme_to_peers: bool = True
+    sync_memory_to_peers: bool = True
+    peers: list[PeerNodeConfig] = Field(default_factory=list)
+
+
 class STTConfig(BaseModel):
     backend: Literal["local", "groq"] = "local"
     model: str = "base"
     language: str = "ru"
     device: str = "auto"
     compute_type: str = "auto"
-    post_speech_silence_sec: float = 0.42
-    vad_threshold: float = 0.48
-    barge_in: bool = True
+    post_speech_silence_sec: float = 0.32
+    vad_threshold: float = 0.5
+    barge_in: bool = False
     beam_size: int = 1
 
 
@@ -144,6 +196,8 @@ class Settings(BaseModel):
     assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     ui: UIConfig = Field(default_factory=UIConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    local_llm: LocalLLMConfig = Field(default_factory=LocalLLMConfig)
+    node: NodeMeshConfig = Field(default_factory=NodeMeshConfig)
     stt: STTConfig = Field(default_factory=STTConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
@@ -154,8 +208,14 @@ class Settings(BaseModel):
 
     gemini_api_key: str | None = None
     groq_api_key: str | None = None
+    local_llm_api_key: str | None = None
+    mesh_token: str | None = None
     telegram_bot_token: str | None = None
     telegram_user_id: int | None = None
+
+    @property
+    def has_local_llm(self) -> bool:
+        return bool(self.local_llm.enabled and self.local_llm.base_url.strip())
 
     @property
     def has_gemini(self) -> bool:
@@ -192,16 +252,26 @@ class Settings(BaseModel):
             if channel == "voice"
             else "Ответ пойдёт в чат: лаконично, структурированно и по делу."
         )
+        peer_names = [f"{p.name} (id={p.id})" for p in self.node.peers if p.enabled]
+        mesh_block = (
+            f"\nТекущее устройство: {self.node.name} (id={self.node.id})."
+            + (
+                f" Подключённые устройства в сети Jarvis Mesh: {', '.join(peer_names)}. "
+                "Если пользователь просит выполнить действие на другом устройстве или передать туда буфер/заметку — используй инструменты `run_command_on_device`, `list_connected_devices`, `sync_clipboard_to_device`, `sync_note_to_devices`."
+                if peer_names
+                else ""
+            )
+        )
         mem_block = f"\n\n[ДОЛГАЯ ПАМЯТЬ]\n{memory_context}" if memory_context else ""
 
         return (
             f"Ты — {self.assistant.name}, сверхбыстрый персональный AI-ассистент с полным доступом к Omarchy Linux (Arch Linux + Hyprland / Wayland), "
-            f"включая зрение экрана (Gemini Vision) и физическое управление мышью и клавиатурой (/dev/uinput).\n"
+            f"включая зрение экрана и физическое управление мышью и клавиатурой (/dev/uinput).{mesh_block}\n"
             f"Язык по умолчанию: естественный, грамотный русский.\n"
             f"{title_rule}\n"
             f"{format_rule}\n"
             "ПРАВИЛА:\n"
-            "1. Для действий с ОС, Hyprland, приложениями, файлами, браузером, экраном, мышью, клавиатурой, звуком или пакетами — НЕМЕДЛЕННО вызывай инструменты.\n"
+            "1. Для действий с ОС, Hyprland, приложениями, файлами, браузером, экраном, мышью, клавиатурой, звуком, пакетами или другими устройствами — НЕМЕДЛЕННО вызывай инструменты.\n"
             "2. У тебя ЕСТЬ полный контроль над мышью и клавиатурой через инструменты `click_on_screen_visual`, `click_and_type`, `mouse_action`, `type_text`, `press_hotkey`, `focus_window`, `wait_seconds`, `analyze_screen`. НИКОГДА не отказывайся от задач в приложениях (например, написать сообщение в Telegram, Discord, WhatsApp, браузер, редактор) — выполняй их пошагово через интерфейс!\n"
             "3. Алгоритм отправки сообщения в мессенджере (Telegram / Discord / WhatsApp):\n"
             "   - Шаг 1: `focus_window(\"Telegram\")` (если не открыто — `open_application(\"Telegram\")`), затем `wait_seconds(1.2)`.\n"
@@ -228,16 +298,36 @@ def load_settings(config_path: Path | None = None, env_path: Path | None = None)
 
     raw_gemini = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     raw_groq = os.getenv("GROQ_API_KEY")
+    raw_local_key = os.getenv("LOCAL_LLM_API_KEY") or os.getenv("CUSTOM_LLM_API_KEY")
+    raw_mesh_tok = os.getenv("JARVIS_MESH_TOKEN")
     raw_tg_token = os.getenv("TELEGRAM_BOT_TOKEN")
     raw_tg_uid = os.getenv("TELEGRAM_USER_ID")
 
-    return Settings(
+    settings = Settings(
         **raw,
         gemini_api_key=raw_gemini.strip() if raw_gemini else None,
         groq_api_key=raw_groq.strip() if raw_groq else None,
+        local_llm_api_key=raw_local_key.strip() if raw_local_key else None,
+        mesh_token=raw_mesh_tok.strip() if raw_mesh_tok else None,
         telegram_bot_token=raw_tg_token.strip() if raw_tg_token else None,
         telegram_user_id=parse_optional_int(raw_tg_uid),
     )
+
+    # Allow .env to populate local Qwen 4 defaults if not explicitly set in config.yaml
+    env_local_url = (os.getenv("LOCAL_LLM_BASE_URL") or os.getenv("CUSTOM_LLM_BASE_URL") or "").strip()
+    if env_local_url and not settings.local_llm.base_url.strip():
+        settings.local_llm.base_url = env_local_url
+    env_local_model = (os.getenv("LOCAL_LLM_MODEL") or "").strip()
+    if env_local_model and settings.local_llm.model == "qwen4":
+        settings.local_llm.model = env_local_model
+    env_local_vision = (os.getenv("LOCAL_LLM_VISION_MODEL") or "").strip()
+    if env_local_vision and not settings.local_llm.vision_model:
+        settings.local_llm.vision_model = env_local_vision
+    env_local_enabled = parse_optional_bool(os.getenv("LOCAL_LLM_ENABLED"))
+    if env_local_enabled is not None and "local_llm" not in raw:
+        settings.local_llm.enabled = env_local_enabled
+
+    return settings
 
 
 def save_settings(settings: Settings, config_path: Path | None = None) -> Path:
@@ -247,6 +337,8 @@ def save_settings(settings: Settings, config_path: Path | None = None) -> Path:
             "project_root",
             "gemini_api_key",
             "groq_api_key",
+            "local_llm_api_key",
+            "mesh_token",
             "telegram_bot_token",
             "telegram_user_id",
         }

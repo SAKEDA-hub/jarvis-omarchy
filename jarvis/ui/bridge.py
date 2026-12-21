@@ -1,4 +1,4 @@
-"""Linux/Omarchy thread-safe Qt6 <-> Asyncio bridge with Dynamic Island IPC & hardware telemetry."""
+"""Linux/Omarchy thread-safe Qt6 <-> Asyncio bridge with Dynamic Island IPC, Unified Theme Sync & Mesh."""
 
 from __future__ import annotations
 
@@ -17,6 +17,11 @@ from PySide6.QtCore import QObject, Signal
 from jarvis.config import Settings, load_settings, save_settings
 from jarvis.core.engine import JarvisCore
 from jarvis.core.safety import PendingConfirmation
+from jarvis.core.theme_manager import (
+    apply_unified_theme,
+    load_theme,
+    theme_mtime,
+)
 from jarvis.telegram_bridge.bot import TelegramBridge
 from jarvis.ui.island_ipc import IslandIPCBridge
 from jarvis.ui.status_pill import TOOL_LABELS_RU
@@ -99,6 +104,10 @@ class JarvisDesktopBridge(QObject):
     tts_muted_changed = Signal(bool)
     mic_changed = Signal(bool)
     wake_mode_changed = Signal(bool)
+    theme_changed = Signal(dict)
+    llm_status_changed = Signal(dict)
+    mesh_nodes_changed = Signal(list)
+    qwen_test_result = Signal(bool, float, str)
     show_hud_requested = Signal()
     hide_hud_requested = Signal()
     toggle_hud_requested = Signal()
@@ -136,6 +145,9 @@ class JarvisDesktopBridge(QObject):
         self._current_hud_state = "STANDBY"
         self._tts_muted = False
         self._shutting_down = False
+        self._target_device: str = "local"
+        self._current_theme: dict[str, Any] = load_theme()
+        self._last_theme_mtime: float = theme_mtime()
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run_loop, name="jarvis_async", daemon=True)
@@ -192,6 +204,11 @@ class JarvisDesktopBridge(QObject):
             status=status,
             mic_muted=bool(self._stt and self._stt.is_muted),
             wake_word=bool(self._settings.assistant.require_wake_word) if self._settings else True,
+            accent_hex=str(self._current_theme.get("accent", "#29d3ff")),
+            theme_preset=str(self._current_theme.get("preset", "mark7")),
+            theme_name=str(self._current_theme.get("name", "Mark VII")),
+            llm_badge=self._core.llm.get_status().get("badge", "") if self._core else "",
+            node_name=self._settings.node.name if self._settings else "",
         )
 
     def _emit_audio_level(self, lvl: float) -> None:
@@ -218,6 +235,7 @@ class JarvisDesktopBridge(QObject):
         self._emit_state("PROCESSING", drop_down=False, status="Запуск нейросети…")
 
         self._settings = load_settings()
+        self._target_device = self._settings.node.default_target or "local"
         self._core = JarvisCore(self._settings)
         self._core.on_tool_status = self._on_tool_status
         self._core.on_before_gui_action = lambda: self.hide_hud_requested.emit()
@@ -253,6 +271,14 @@ class JarvisDesktopBridge(QObject):
             self.mic_changed.emit(True)
         else:
             self.mic_changed.emit(False)
+
+        self._current_theme = load_theme()
+        self._last_theme_mtime = theme_mtime()
+        self.theme_changed.emit(dict(self._current_theme))
+        llm_st = self._core.llm.get_status()
+        self.llm_status_changed.emit(llm_st)
+        nodes = await self._core.mesh.list_nodes(llm_status=llm_st, theme=self._current_theme)
+        self.mesh_nodes_changed.emit(nodes)
 
         greeting = (
             f"Системы Omarchy в норме, {self._settings.assistant.user_title}."
@@ -330,7 +356,6 @@ class JarvisDesktopBridge(QObject):
         return {"ok": False, "error": f"unknown_command:{cmd}"}
 
     def trigger_ptt(self) -> None:
-        """Immediately wake Jarvis (bypassing wake-word wait for 12s) and drop down Dynamic Island."""
         if self._stt and self._stt.is_muted:
             self._stt.set_muted(False)
             self.mic_changed.emit(True)
@@ -359,10 +384,14 @@ class JarvisDesktopBridge(QObject):
 
     def get_settings_snapshot(self) -> dict[str, Any]:
         s = self._settings or load_settings()
+        th = load_theme()
+        self._current_theme = th
         return {
-            "theme": s.ui.theme,
+            "theme": th.get("preset", s.ui.theme),
+            "unified_theme": th,
             "opacity": s.ui.opacity,
             "always_on_top": s.ui.always_on_top,
+            "chat_open_by_default": s.ui.chat_open_by_default,
             "require_wake_word": s.assistant.require_wake_word,
             "wake_word": s.assistant.wake_words[0] if s.assistant.wake_words else "джарвис",
             "conversation_window_sec": s.assistant.conversation_window_sec,
@@ -372,13 +401,118 @@ class JarvisDesktopBridge(QObject):
             "stt_backend": s.stt.backend,
             "stt_model": s.stt.model,
             "cpu_label": self._cpu_label,
+            "node_id": s.node.id,
+            "node_name": s.node.name,
+            "local_llm_enabled": s.local_llm.enabled,
+            "local_llm_base_url": s.local_llm.base_url,
+            "local_llm_model": s.local_llm.model,
+            "local_llm_vision_model": s.local_llm.vision_model,
         }
+
+    # ── Unified Theme Sync (Desktop HUD -> PhoneBox + Island + Mesh Peers) ──
+
+    def set_unified_theme(self, patch: dict[str, Any]) -> None:
+        """Apply a Stark style across Desktop HUD, PhoneBox, Dynamic Island & connected Mesh peers."""
+        def _worker() -> None:
+            try:
+                saved, _pb = apply_unified_theme(patch, sync_phonebox=True, source="desktop_hud")
+                self._current_theme = saved
+                self._last_theme_mtime = theme_mtime()
+                s = self._settings or load_settings()
+                self._settings = s
+                s.ui.theme = str(saved.get("preset", "mark7"))
+                save_settings(s)
+                self.theme_changed.emit(dict(saved))
+                if self._island is not None:
+                    self._island.update(
+                        accent_hex=str(saved.get("accent", "#29d3ff")),
+                        theme_preset=str(saved.get("preset", "mark7")),
+                        theme_name=str(saved.get("name", "Mark VII")),
+                    )
+                if self._core and self._loop and not self._loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        self._core.mesh.broadcast_theme(saved),
+                        self._loop,
+                    )
+            except Exception as exc:
+                log.warning("Unified theme sync error: %s", exc)
+
+        threading.Thread(target=_worker, name="jarvis_theme_sync", daemon=True).start()
+
+    # ── Local Qwen 4 & Multi-Device Mesh Controls ─────────────────────────
+
+    def set_target_device(self, target: str) -> None:
+        self._target_device = (target or "local").strip().lower() or "local"
+
+    def update_local_llm(self, *, enabled: bool, base_url: str, model: str, vision_model: str = "") -> None:
+        s = self._settings or load_settings()
+        self._settings = s
+        s.local_llm.enabled = bool(enabled)
+        s.local_llm.base_url = base_url.strip()
+        s.local_llm.model = model.strip() or "qwen4"
+        s.local_llm.vision_model = vision_model.strip()
+        save_settings(s)
+        if self._core:
+            self._core.apply_settings_update()
+            st = self._core.llm.get_status()
+            self.llm_status_changed.emit(st)
+            if self._island is not None:
+                self._island.update(llm_badge=st.get("badge", ""))
+
+    def test_local_llm(self, base_url: str) -> None:
+        if self._core is None or self._loop is None or self._loop.is_closed():
+            return
+
+        async def _run() -> None:
+            if not self._core:
+                return
+            ok, ms, detail, _models = await self._core.llm.ping_local_llm(base_url_override=base_url)
+            self.qwen_test_result.emit(ok, float(ms), detail)
+            self.llm_status_changed.emit(self._core.llm.get_status())
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def refresh_mesh_nodes(self) -> None:
+        if self._core is None or self._loop is None or self._loop.is_closed():
+            return
+
+        async def _run() -> None:
+            if not self._core:
+                return
+            nodes = await self._core.mesh.list_nodes(
+                force_refresh=True,
+                llm_status=self._core.llm.get_status(),
+                theme=self._current_theme,
+            )
+            self.mesh_nodes_changed.emit(nodes)
+
+        asyncio.run_coroutine_threadsafe(_run(), self._loop)
+
+    def add_mesh_peer(self, peer_id: str, name: str, url: str) -> None:
+        if self._core is None or not url.strip():
+            return
+        self._core.mesh.upsert_peer(
+            peer_id=peer_id or "pc",
+            name=name or "Основной ПК",
+            url=url.strip(),
+            aliases=["пк", "комп", "компьютер", "pc"] if (peer_id or "pc").lower() == "pc" else [],
+            capabilities=["desktop_control", "qwen4"],
+        )
+        self.refresh_mesh_nodes()
+
+    def remove_mesh_peer(self, peer_id: str) -> None:
+        if self._core is None:
+            return
+        self._core.mesh.remove_peer(peer_id)
+        if self._target_device == peer_id.lower():
+            self._target_device = "local"
+        self.refresh_mesh_nodes()
 
     def apply_customization(self, cfg: dict[str, Any]) -> None:
         s = self._settings or load_settings()
         self._settings = s
         if "theme" in cfg:
-            s.ui.theme = cfg["theme"]
+            s.ui.theme = str(cfg["theme"])
         if "opacity" in cfg:
             s.ui.opacity = max(65, min(100, int(cfg["opacity"])))
         if "always_on_top" in cfg:
@@ -471,6 +605,23 @@ class JarvisDesktopBridge(QObject):
                 session.push(delta)
 
         try:
+            # Explicit remote target selected in Desktop HUD ("pc" / "all")
+            tgt = self._target_device
+            if tgt not in ("local", "", self._core.settings.node.id.lower()):
+                res = await self._core.mesh.dispatch_command(tgt, text, source="pc_text")
+                reply = str(res.get("reply") if res.get("ok") else (res.get("error") or "Нет связи с устройством."))
+                _on_chunk(reply)
+                if session is not None:
+                    session.finish()
+                    await session.wait_first_audio_or_done(timeout=8.0)
+                self.assistant_done.emit(reply)
+                if self._island is not None:
+                    self._island.update(last_reply=reply, mark_done=True)
+                self.latency_updated.emit(round((time.perf_counter() - t0) * 1000.0, 1), "MESH")
+                if session is None:
+                    self._emit_state("MUTED" if (self._stt and self._stt.is_muted) else "STANDBY", drop_down=False)
+                return
+
             resp = await self._core.handle_input(
                 text, source="pc_text", channel="voice", on_text_chunk=_on_chunk
             )
@@ -494,6 +645,7 @@ class JarvisDesktopBridge(QObject):
                 else (resp.metrics.llm_total_ms or round((time.perf_counter() - t0) * 1000.0, 1))
             )
             self.latency_updated.emit(float(ms), resp.tier)
+            self.llm_status_changed.emit(self._core.llm.get_status())
             if session is None:
                 self._emit_state("MUTED" if (self._stt and self._stt.is_muted) else "STANDBY", drop_down=False)
         except asyncio.CancelledError:
@@ -578,7 +730,6 @@ class JarvisDesktopBridge(QObject):
         self.toggle_mic()
 
     def stop_response(self, *, clear_pending: bool = False) -> bool:
-        """Immediately stop Jarvis while thinking, calling tools, or speaking an answer."""
         stopped = False
         if self._pipeline is not None:
             stopped = self._pipeline.abort_active() or stopped
@@ -603,13 +754,31 @@ class JarvisDesktopBridge(QObject):
         return stopped
 
     def stop_speaking(self) -> None:
-        """Backward-compatible alias that performs a full immediate stop."""
         self.stop_response()
 
     def _poll_telemetry(self) -> None:
         psutil.cpu_percent(interval=None)
         while not self._telemetry_stop.is_set():
             try:
+                # Watch shared ~/.config/jarvis-phonebox/theme.json for changes from PhoneBox or Mesh peers!
+                t_mt = theme_mtime()
+                if t_mt > self._last_theme_mtime:
+                    self._last_theme_mtime = t_mt
+                    loaded = load_theme()
+                    if (
+                        loaded.get("accent") != self._current_theme.get("accent")
+                        or loaded.get("env") != self._current_theme.get("env")
+                        or loaded.get("preset") != self._current_theme.get("preset")
+                    ):
+                        self._current_theme = loaded
+                        self.theme_changed.emit(dict(loaded))
+                        if self._island is not None:
+                            self._island.update(
+                                accent_hex=str(loaded.get("accent", "#29d3ff")),
+                                theme_preset=str(loaded.get("preset", "mark7")),
+                                theme_name=str(loaded.get("name", "Mark VII")),
+                            )
+
                 cpu = float(psutil.cpu_percent(interval=None))
                 vm = psutil.virtual_memory()
                 disk_path = "/" if Path("/").exists() else "C:\\"
@@ -629,7 +798,7 @@ class JarvisDesktopBridge(QObject):
                 self.telemetry_data.emit(payload)
             except Exception:
                 pass
-            self._telemetry_stop.wait(2.5)
+            self._telemetry_stop.wait(1.5)
 
     async def _cleanup_async(self) -> None:
         if self._active_text_task and not self._active_text_task.done():

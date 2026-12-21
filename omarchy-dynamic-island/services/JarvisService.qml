@@ -22,6 +22,10 @@ Item {
   property real audioLevel: 0.0
   property string pendingDescription: ""
   property string pendingId: ""
+  property string accentColor: "#29d3ff"
+  property string themeName: "Mark VII"
+  property string llmBadge: ""
+  property string nodeName: ""
   property double doneAt: 0
   property double updatedAt: 0
   property double nowMs: Date.now()
@@ -89,6 +93,12 @@ Item {
       var pend = d.pending
       svc.pendingDescription = (pend && pend.description) ? String(pend.description).substring(0, 180) : ""
       svc.pendingId = (pend && pend.id) ? String(pend.id) : ""
+      if (d.accent_hex && String(d.accent_hex).indexOf("#") === 0) {
+        svc.accentColor = String(d.accent_hex)
+      }
+      if (d.theme_name) svc.themeName = String(d.theme_name)
+      if (d.llm_badge !== undefined) svc.llmBadge = String(d.llm_badge || "")
+      if (d.node_name !== undefined) svc.nodeName = String(d.node_name || "")
       svc.doneAt = Number(d.done_at || 0)
       svc.updatedAt = Number(d.ts || Date.now())
       svc.nowMs = Date.now()
