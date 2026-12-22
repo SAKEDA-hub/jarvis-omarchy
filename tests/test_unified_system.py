@@ -15,7 +15,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from jarvis.config import AIProviderConfig, LocalLLMConfig, NodeMeshConfig, PeerNodeConfig, Settings, load_settings, save_settings, upsert_env_secret
-from jarvis.core.llm import LLMClient
+from jarvis.core.engine import JarvisCore, _looks_like_phantom_action
+from jarvis.core.llm import LLMClient, StreamEvent
 from jarvis.core.local_llm_setup import pick_best_models, probe_openai_server, warmup_local_model
 from jarvis.core.mesh import MeshDiscoveryResponder, MeshManager
 from jarvis.core.router import CommandRouter
@@ -514,10 +515,59 @@ def test_opensky_zoom_shortcuts_and_workflows() -> None:
     print("✓ opensky_zoom_shortcuts_and_workflows passed")
 
 
+async def test_phantom_action_guard_and_multistep_routing() -> None:
+    router = CommandRouter()
+
+    # 1. Concrete "зайди в браузер и пропиши <query>" runs browser_search directly
+    d1 = router.route("зайди в браузер и пропиши погода в Москве")
+    assert d1.tier == "T0_INSTANT" and d1.fast_tool == "browser_search"
+    assert d1.fast_args["query"] == "погода в москве"
+
+    # 2. Vague "зайди в браузер и пропиши что-то там" goes to T2_SMART (never stops at open_application!)
+    d2 = router.route("зайди в браузер и пропиши что-то там")
+    assert d2.tier == "T2_SMART"
+
+    # 3. Multi-step "открой телеграм и напиши маме привет" goes to T2_SMART (never hijacked by T0 open_application!)
+    d3 = router.route("открой телеграм и напиши маме привет")
+    assert d3.tier == "T2_SMART"
+
+    # 4. Phantom action detector catches fake promises and allows clarifying questions
+    assert _looks_like_phantom_action("открой браузер и найди котиков", "Принято, перехожу к выполнению.") is True
+    assert _looks_like_phantom_action("зайди в браузер и пропиши что-то там", "Что именно мне ввести в браузере, сэр?") is False
+
+    # 5. End-to-end JarvisCore test: model first promises action without tool -> Guard retries -> model asks clarifying question!
+    with tempfile.TemporaryDirectory() as td:
+        s = Settings()
+        s.memory.db_path = str(Path(td) / "mem.db")
+        core = JarvisCore(s)
+        await core.init()
+
+        turns = 0
+
+        async def _fake_stream_turn(**_kwargs):
+            nonlocal turns
+            turns += 1
+            if turns == 1:
+                yield StreamEvent(kind="text", text="Принято, сэр, перехожу к выполнению.")
+                yield StreamEvent(kind="done")
+            else:
+                yield StreamEvent(kind="text", text="Что именно мне ввести в браузере, сэр?")
+                yield StreamEvent(kind="done")
+
+        core.llm.stream_turn = _fake_stream_turn  # type: ignore[assignment]
+        resp = await core.handle_input("зайди в браузер и пропиши что-то там", source="pc_text")
+        assert turns == 2, f"Expected Phantom Action Guard retry, got {turns} turns"
+        assert "Что именно" in resp.text
+        assert resp.expects_followup is True
+        await core.shutdown()
+    print("✓ phantom_action_guard_and_multistep_routing passed")
+
+
 async def main() -> None:
     test_theme_manager()
     test_config_no_secrets_saved()
     test_opensky_zoom_shortcuts_and_workflows()
+    await test_phantom_action_guard_and_multistep_routing()
     await test_local_qwen_streaming_and_tool_calls()
     await test_local_qwen_inline_tool_calls_and_400_retry()
     await test_local_llm_autodiscover_and_warmup()

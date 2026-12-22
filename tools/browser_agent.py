@@ -363,7 +363,7 @@ async def browser_search(ctx: ToolContext, query: str, engine: str = "google") -
 
 @tool(
     name="browser_click",
-    description="Кликнуть по ссылке или кнопке на веб-странице по тексту или CSS-селектору.",
+    description="Кликнуть по ссылке или кнопке на веб-странице по тексту или CSS-селектору (работает и в уже открытом браузере через Vision).",
     parameters={
         "type": "object",
         "properties": {"target": {"type": "string"}},
@@ -372,6 +372,15 @@ async def browser_search(ctx: ToolContext, query: str, engine: str = "google") -
     category="browser",
 )
 async def browser_click(ctx: ToolContext, target: str) -> ToolResult:
+    # If no Playwright/CDP session is open, operate directly on the user's already-open browser via Vision!
+    if _browser._page is None and not await _browser.try_attach_cdp(ctx):
+        client = _find_open_browser_window()
+        if client is not None and _focus_hyprland_client(client):
+            time.sleep(0.10)
+            from tools.screen_agent import click_on_screen_visual
+
+            return await click_on_screen_visual(ctx, target_description=f"кнопка или ссылка «{target}» в браузере")
+
     page = await _browser.ensure_page(ctx)
     await page.bring_to_front()
     for strat in (
@@ -392,7 +401,7 @@ async def browser_click(ctx: ToolContext, target: str) -> ToolResult:
 
 @tool(
     name="browser_fill",
-    description="Заполнить текстовое поле на странице и опционально отправить Enter.",
+    description="Заполнить текстовое поле (или адресную строку / поиск) в браузере и опционально нажать Enter.",
     parameters={
         "type": "object",
         "properties": {
@@ -405,6 +414,27 @@ async def browser_click(ctx: ToolContext, target: str) -> ToolResult:
     category="browser",
 )
 async def browser_fill(ctx: ToolContext, field: str, text: str, submit: bool = False) -> ToolResult:
+    # If no Playwright/CDP session is active, fill directly in the user's real open browser window!
+    if _browser._page is None and not await _browser.try_attach_cdp(ctx):
+        client = _find_open_browser_window()
+        if client is not None and _focus_hyprland_client(client):
+            time.sleep(0.10)
+            low_f = field.lower()
+            if any(k in low_f for k in ("адрес", "url", "address", "строк")):
+                input_ctl.press_keys(["ctrl", "l"])
+                time.sleep(0.06)
+                ok, msg = input_ctl.paste_text(text, press_enter=submit, clear_first=False)
+                return ToolResult(ok=ok, message=msg)
+            from tools.screen_agent import click_and_type
+
+            return await click_and_type(
+                ctx,
+                target_description=f"поле ввода «{field}» в окне браузера",
+                text=text,
+                press_enter=submit,
+                clear_first=True,
+            )
+
     page = await _browser.ensure_page(ctx)
     for strat in (
         lambda: page.get_by_placeholder(field).first,

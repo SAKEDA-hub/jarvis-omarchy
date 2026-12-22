@@ -168,10 +168,17 @@ class VoicePipeline:
                     total_fa = round((stt_ms or 0.0) + session.first_audio_ms, 1)
                     if self._on_latency:
                         self._on_latency(total_fa, response.tier)
-                # Always return to STANDBY after handling a command so he won't keep listening
-                self.core.reset_wake_window()
-                if not self.tts.is_playing():
-                    self._emit_state("MUTED" if self.stt.is_muted else "STANDBY")
+                if response.expects_followup:
+                    # Jarvis asked a clarifying question -> wait for TTS to finish, then keep mic listening for the answer!
+                    while self.tts.is_playing():
+                        await asyncio.sleep(0.05)
+                    self.core.trigger_wake_window(15.0)
+                    self._emit_state("LISTENING")
+                else:
+                    # Always return to STANDBY after handling a normal command so he won't keep listening
+                    self.core.reset_wake_window()
+                    if not self.tts.is_playing():
+                        self._emit_state("MUTED" if self.stt.is_muted else "STANDBY")
             except asyncio.CancelledError:
                 session.abort()
                 self.tts.stop()

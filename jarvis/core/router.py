@@ -38,6 +38,19 @@ _COMPLEX_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# Detects multi-step requests ("открой браузер и пропиши ...", "зайди в телеграм, напиши ...")
+_MULTI_STEP_RE = re.compile(
+    r"(\s+и\s+(?:пропиш|впиш|введ|вбей|напиш|напечат|найд|поищ|загугл|нажм|кликн|выбер|отправ|включ|открой|перейд|скач|прочита|посмотр|сохран|сделай|постав)|"
+    r",\s*(?:а\s+)?(?:потом|затем|пропиш|впиш|введ|вбей|напиш|напечат|найд|поищ|нажм|кликн|отправ|включ|перейд)|"
+    r"\b(?:потом|затем|после\s+этого|чтобы|и\s+там)\b)",
+    re.IGNORECASE,
+)
+
+_VAGUE_QUERY_RE = re.compile(
+    r"^(?:что[- ]?(?:то|нибудь)|чего[- ]?(?:то|нибудь)|там|туда|сюда|это|то|какой[- ]?(?:то|нибудь)|как[- ]?нибудь)(?:\s+там)?$",
+    re.IGNORECASE,
+)
+
 _FILLER_PREFIX = re.compile(
     r"^(?:(?:сэр|эй|слушай|окей|ок|пожалуйста|можешь|давай|ну-ка|быстро|сейчас|быстренько)[,\s]+)+",
     re.IGNORECASE,
@@ -263,7 +276,31 @@ class CommandRouter:
                     fast_reply=f"Да{self.sir_suffix}",
                 )
 
-        # 6. Focus window / save note / search / open site or app
+        # 6. Multi-step browser search ("зайди в браузер и пропиши/найди <конкретный запрос>")
+        m_br_search = re.match(
+            r"^(?:зайди|открой|запусти|перейди)\s+(?:в\s+|на\s+)?(?:браузер|хром|интернет|гугл|google|яндекс|yandex)\s*"
+            r"(?:и|,)\s*(?:там\s+)?(?:пропиши|впиши|введи|вбей|напечатай|напиши|найди|поищи|загугли)\s+(?:там\s+)?(.+)$",
+            lower,
+        )
+        if m_br_search:
+            q = re.sub(r"^(?:в\s+поиске?\s+|запрос\s+)", "", m_br_search.group(1).strip()).strip("«»\"' ")
+            if q and not _VAGUE_QUERY_RE.match(q) and not _MULTI_STEP_RE.search(q):
+                eng = "yandex" if ("яндекс" in lower or "yandex" in lower) else "google"
+                return RouteDecision(
+                    tier="T0_INSTANT",
+                    reason="fast_browser_open_and_search",
+                    fast_tool="browser_search",
+                    fast_args={"query": q, "engine": eng},
+                    fast_reply=f"Ищу «{q}» в браузере{self.sir_suffix}",
+                )
+            # Vague or complex follow-up -> send to full agentic T2_SMART so he asks or runs all steps!
+            return RouteDecision(tier="T2_SMART", reason="multi_step_or_vague_browser")
+
+        # Never hijack multi-step commands with single-step T0_INSTANT app/site launchers!
+        if _MULTI_STEP_RE.search(lower):
+            return RouteDecision(tier="T2_SMART", reason="multi_step_task")
+
+        # 6B. Focus window / save note / search / open site or app
         m_win = re.match(r"^(?:переключи(?:сь)?\s+на\s+окно|открой\s+окно|активируй\s+окно)\s+(.+)$", lower)
         if m_win:
             return RouteDecision(tier="T0_INSTANT", reason="fast_focus_win", fast_tool="focus_window", fast_args={"title": m_win.group(1).strip()})
@@ -283,18 +320,18 @@ class CommandRouter:
             q = m_gg.group(1).strip()
             return RouteDecision(tier="T0_INSTANT", reason="fast_google", fast_tool="browser_search", fast_args={"query": q, "engine": "google"}, fast_reply=f"Ищу в Google: {q}{self.sir_suffix}")
 
-        m_open = re.match(r"^(?:открой|запусти|включи|зайди\s+на|перейди\s+на|открыть|запустить)\s+(.+)$", lower)
+        m_open = re.match(r"^(?:открой|запусти|включи|зайди\s+(?:на|в)|перейди\s+на|открыть|запустить)\s+(.+)$", lower)
         if m_open:
             raw_target = m_open.group(1).strip()
             target = _clean_app_query(raw_target)
             if target in {"рабочий стол", "загрузки", "документы", "изображения", "картинки", "видео", "музыка", "домашняя"}:
                 return RouteDecision(tier="T0_INSTANT", reason="fast_folder", fast_tool="open_path", fast_args={"path": target}, fast_reply=f"Открываю папку «{target}»{self.sir_suffix}")
             resolved_app = _resolve_alias(target)
-            if resolved_app is not None:
+            if resolved_app is not None and len(target.split()) <= 3:
                 return RouteDecision(tier="T0_INSTANT", reason="fast_app", fast_tool="open_application", fast_args={"app_name": resolved_app[0]}, fast_reply=f"Запускаю {resolved_app[0]}{self.sir_suffix}")
             if target in SITE_SHORTCUTS or ("." in target and " " not in target and not target.endswith((".py", ".sh", ".txt", ".pdf"))):
                 return RouteDecision(tier="T0_INSTANT", reason="fast_site", fast_tool="browser_open_url", fast_args={"url": target}, fast_reply=f"Открываю {target}{self.sir_suffix}")
-            if len(target.split()) <= 2 and " и " not in target:
+            if len(target.split()) <= 2 and " и " not in target and "," not in target:
                 return RouteDecision(tier="T0_INSTANT", reason="fast_app", fast_tool="open_application", fast_args={"app_name": target}, fast_reply=f"Запускаю {target}{self.sir_suffix}")
 
         # Standalone app/site launch (e.g. user says/types just "телеграмм", "браузер", "ютуб", "дискорд")

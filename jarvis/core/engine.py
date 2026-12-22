@@ -71,6 +71,37 @@ _DIRECT_REPLY_TOOLS = {
     "wait_seconds",
 }
 
+_ACTION_REQUEST_RE = re.compile(
+    r"\b(открой|зайди|запусти|включи|выключи|закрой|напиши|пропиши|впиши|введи|вбей|напечатай|"
+    r"найди|поищи|загугли|погугли|нажми|кликни|переключи|перейди|отправь|поставь|сделай|"
+    r"удали|установи|прокрути|листай|посмотри|прочитай|скопируй|передай|забери|запомни|запиши|сохрани)\b",
+    re.IGNORECASE,
+)
+
+_FAKE_PROMISE_RE = re.compile(
+    r"\b(принял|принято|выполняю|приступаю|перехожу\s+к\s+выполнению|открываю|запускаю|"
+    r"ввожу|пишу|нажимаю|кликаю|ищу|переключаю|отправляю|сейчас\s+(?:открою|сделаю|найду|напишу|введу|запущу|перейду|выполню)|"
+    r"задача\s+выполнена|выполнено|готово|есть,\s*сэр|да,\s*сэр)\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_phantom_action(user_text: str, reply_text: str) -> bool:
+    """Detect when an LLM verbally promises/claims an action without actually calling any tool."""
+    clean_reply = reply_text.strip()
+    if not clean_reply:
+        return True
+    # Genuine clarifying questions are ALWAYS allowed!
+    if "?" in clean_reply:
+        return False
+    if _FAKE_PROMISE_RE.search(clean_reply):
+        return True
+    if _ACTION_REQUEST_RE.search(user_text) and len(clean_reply) < 180:
+        # Short non-question reply to an imperative action command with zero tool calls -> suspicious!
+        if not any(w in clean_reply.lower() for w in ("не могу", "недоступ", "ошибк", "уточни", "подскажи", "какой", "какую", "что именно")):
+            return True
+    return False
+
 
 def _levenshtein(a: str, b: str) -> int:
     if len(a) < len(b):
@@ -95,6 +126,7 @@ class CoreResponse:
     metrics: LatencyMetrics = field(default_factory=LatencyMetrics)
     handled_safety: bool = False
     is_wake_ack: bool = False
+    expects_followup: bool = False
     sound_clip: Path | None = None
 
 
@@ -415,21 +447,25 @@ class JarvisCore:
         chosen_clip: Path | None = None
 
         _multi_step_markers = (
-            "напиши", "отправ", "сообщен", "контакт", "чат", "клик", "нажм",
-            "введ", "напечат", "выбер", "потом", "затем", " и ", "чтобы",
+            "напиши", "пропиш", "впиш", "вбей", "встав", "отправ", "сообщен",
+            "контакт", "чат", "клик", "нажм", "введ", "напечат", "выбер",
+            "найд", "поищ", "загугл", "перейд", "потом", "затем", "после",
+            " и ", "чтобы", "там", "заодно", ",",
         )
+        is_action_request = bool(_ACTION_REQUEST_RE.search(cleaned_text))
         is_multi_step_intent = (
             decision.tier == "T2_SMART"
             or any(m in cleaned_text.lower() for m in _multi_step_markers)
         )
+        phantom_retries = 0
 
         for _step in range(self.settings.assistant.max_tool_steps):
             t_turn = time.perf_counter()
             step_text_chunks: list[str] = []
             step_tool_calls: list[ToolCallRequest] = []
-            # On action/command turns, buffer text until we know whether tools were called
-            # so TTS never wastes time voicing filler before or after an action command.
-            buffer_text = is_multi_step_intent or bool(tools_used)
+            # Buffer text on any action / multi-step turn so TTS never voices fake promises
+            # ("Выполняю...") before we verify whether tools were actually invoked.
+            buffer_text = is_action_request or is_multi_step_intent or bool(tools_used)
 
             async for event in self.llm.stream_turn(
                 tier=decision.tier,
@@ -442,23 +478,83 @@ class JarvisCore:
                         first_token_seen = True
                         metrics.llm_ttft_ms = metrics.mark_elapsed_ms(t_turn)
                     step_text_chunks.append(event.text)
-                    final_text_parts.append(event.text)
                     if not buffer_text:
+                        final_text_parts.append(event.text)
                         await self._emit_chunk(on_text_chunk, event.text)
                 elif event.kind == "tool_calls":
                     step_tool_calls.extend(event.tool_calls)
 
             if not step_tool_calls:
+                step_text = "".join(step_text_chunks).strip()
+                # PHANTOM ACTION GUARD: never accept "Принято / Открываю / Выполняю" without real tool execution!
+                if not tools_used and phantom_retries < 2 and _looks_like_phantom_action(cleaned_text, step_text):
+                    phantom_retries += 1
+                    final_text_parts.clear()
+                    log.warning(
+                        "Phantom Action Guard triggered (retry %d/2): model replied %r without tool calls",
+                        phantom_retries,
+                        step_text[:120],
+                    )
+                    tool_schemas = self.plugins.openai_schemas()
+                    messages.append({"role": "assistant", "content": step_text or "..."})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[СИСТЕМНАЯ ПРОВЕРКА]: Ты ответил текстом без вызова инструментов, "
+                                "поэтому на компьютере НИЧЕГО не выполнилось. Запрещено говорить "
+                                "«принято / выполняю / открываю / готово» без вызова инструмента. "
+                                "Либо прямо сейчас вызови нужный инструмент, чтобы выполнить задачу, "
+                                "либо — если в запросе не хватает конкретики (например, что именно ввести "
+                                "или какой сайт/контакт открыть) — задай пользователю один короткий "
+                                "уточняющий вопрос со знаком «?»."
+                            ),
+                        }
+                    )
+                    continue
+
+                # MULTI-STEP COMPLETION GUARD: don't stop right after opening an app when user asked for more!
+                if (
+                    is_multi_step_intent
+                    and len(tools_used) == 1
+                    and tools_used[0] in ("open_application", "focus_window")
+                    and all_tools_ok
+                    and phantom_retries < 2
+                    and "?" not in step_text
+                ):
+                    phantom_retries += 1
+                    final_text_parts.clear()
+                    log.warning(
+                        "Multi-step completion guard triggered after %s; nudging model to finish remaining steps",
+                        tools_used[0],
+                    )
+                    tool_schemas = self.plugins.openai_schemas()
+                    messages.append({"role": "assistant", "content": step_text or "Окно открыто."})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[СИСТЕМНАЯ ПРОВЕРКА]: Ты только открыл или переключил окно, но не выполнил "
+                                "остальную часть просьбы пользователя! Продолжи выполнение через инструменты "
+                                "(например, browser_search, browser_open_url, browser_fill, click_and_type, "
+                                "click_on_screen_visual, type_text), либо задай короткий уточняющий вопрос "
+                                "с «?», если пользователь не указал, что именно ввести или открыть."
+                            ),
+                        }
+                    )
+                    continue
+
                 # If this was a multi-step action-only command that succeeded, skip verbose LLM TTS
                 # and respond instantly with a pre-recorded movie phrase ("Да, сэр.", "Есть.", etc.).
-                if all_tools_ok and self.sound_pack.is_action_only(tools_used):
+                if all_tools_ok and tools_used and "?" not in step_text and self.sound_pack.is_action_only(tools_used):
                     clip_match = self.sound_pack.reply_for_tools(tools_used, cleaned_text)
                     if clip_match is not None:
                         clip_text, chosen_clip = clip_match
                         final_text_parts = [clip_text]
                         break
-                if buffer_text and step_text_chunks:
-                    await self._emit_chunk(on_text_chunk, "".join(step_text_chunks))
+                if buffer_text and step_text:
+                    final_text_parts.append(step_text)
+                    await self._emit_chunk(on_text_chunk, step_text)
                 break
 
             # Execute requested tool(s)
@@ -538,23 +634,31 @@ class JarvisCore:
             final_reply = re.sub(r"`[^`]+`", "", final_reply)
             final_reply = re.sub(r"\s{2,}", " ", final_reply).strip()
         if not final_reply:
-            if all_tools_ok and self.sound_pack.is_action_only(tools_used):
+            if all_tools_ok and tools_used and self.sound_pack.is_action_only(tools_used):
                 clip_match = self.sound_pack.reply_for_tools(tools_used, cleaned_text)
                 if clip_match is not None:
                     final_reply, chosen_clip = clip_match
             if not final_reply:
-                final_reply = self._format_sir_reply("Задача выполнена")
+                if tools_used and all_tools_ok:
+                    final_reply = self._format_sir_reply("Задача выполнена")
+                elif tools_used and not all_tools_ok:
+                    final_reply = self._format_sir_reply("Не все шаги удалось выполнить — уточните, как продолжить?")
+                else:
+                    final_reply = self._format_sir_reply("Уточните, пожалуйста, что именно мне нужно сделать?")
                 if chosen_clip is None:
                     await self._emit_chunk(on_text_chunk, final_reply)
 
+        expects_followup = final_reply.rstrip().endswith("?")
+
         await self.memory.add_message("assistant", final_reply, source=source)
         metrics.llm_total_ms = metrics.mark_elapsed_ms(t_start)
-        log.info("%s | reason=%s", metrics.format_summary(), decision.reason)
+        log.info("%s | reason=%s | tools=%d | followup=%s", metrics.format_summary(), decision.reason, len(tools_used), expects_followup)
 
         return CoreResponse(
             text=final_reply,
             tier=decision.tier,
             attachments=all_attachments,
             metrics=metrics,
+            expects_followup=expects_followup,
             sound_clip=chosen_clip,
         )
