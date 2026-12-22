@@ -52,6 +52,12 @@ TOOL_LABELS_RU = {
     "pull_clipboard_from_device": "Получаю буфер обмена",
     "discover_mesh_and_qwen": "Сканирую сеть и Qwen",
     "sync_note_to_devices": "Синхронизирую заметку",
+    "inspect_screen_region": "Приближаю область экрана",
+    "diagnose_computer": "Диагностирую систему",
+    "save_workflow": "Сохраняю сценарий",
+    "run_workflow": "Выполняю сценарий",
+    "list_workflows": "Читаю сценарии",
+    "delete_workflow": "Удаляю сценарий",
 }
 
 

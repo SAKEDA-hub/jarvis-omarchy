@@ -345,6 +345,8 @@ class JarvisCore:
             safety=self.safety,
             llm=self.llm,
             mesh=self.mesh,
+            plugins=self.plugins,
+            router=self.router,
             source=source,
             on_before_gui_action=self.on_before_gui_action,
         )

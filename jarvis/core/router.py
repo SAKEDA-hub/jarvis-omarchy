@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -53,14 +54,36 @@ _KEY_MAP = {
     "таб": "tab", "tab": "tab",
     "бэкспейс": "backspace", "backspace": "backspace", "удали символ": "backspace",
     "вниз": "down", "вверх": "up", "влево": "left", "вправо": "right",
-    "скопируй": "ctrl+c", "копировать": "ctrl+c",
+    "скопируй": "ctrl+c", "копировать": "ctrl+c", "copy selection": "ctrl+c",
+    "вырежи": "ctrl+x", "вырезать": "ctrl+x",
     "вставь": "ctrl+v", "вставить": "ctrl+v",
-    "выдели всё": "ctrl+a", "выдели все": "ctrl+a", "выделить всё": "ctrl+a", "выделить все": "ctrl+a",
+    "выдели всё": "ctrl+a", "выдели все": "ctrl+a", "выделить всё": "ctrl+a", "выделить все": "ctrl+a", "select all": "ctrl+a",
     "отмени действие": "ctrl+z", "отмени": "ctrl+z",
-    "повтори действие": "ctrl+shift+z",
+    "повтори действие": "ctrl+shift+z", "верни действие": "ctrl+shift+z",
     "сохрани": "ctrl+s", "сохранить": "ctrl+s",
-    "закрой вкладку": "ctrl+w", "новая вкладка": "ctrl+t",
-    "переключи окно": "alt+tab", "следующее окно": "alt+tab",
+    "жирный": "ctrl+b", "сделай жирным": "ctrl+b", "bold": "ctrl+b",
+    "курсив": "ctrl+i", "сделай курсивом": "ctrl+i", "italic": "ctrl+i",
+    "подчеркни": "ctrl+u", "underline": "ctrl+u",
+    "в начало строки": "home", "start of line": "home",
+    "в конец строки": "end", "end of line": "end",
+    "в начало страницы": "ctrl+home", "в самый верх": "ctrl+home", "scroll to the top": "ctrl+home",
+    "в конец страницы": "ctrl+end", "в самый низ": "ctrl+end", "scroll to the bottom": "ctrl+end",
+    "страница вниз": "pagedown", "page down": "pagedown",
+    "страница вверх": "pageup", "page up": "pageup",
+    "закрой вкладку": "ctrl+w", "close tab": "ctrl+w",
+    "новая вкладка": "ctrl+t", "открой новую вкладку": "ctrl+t", "new tab": "ctrl+t",
+    "верни закрытую вкладку": "ctrl+shift+t", "открой закрытую вкладку": "ctrl+shift+t", "reopen closed tab": "ctrl+shift+t",
+    "следующая вкладка": "ctrl+tab", "next tab": "ctrl+tab",
+    "предыдущая вкладка": "ctrl+shift+tab", "previous tab": "ctrl+shift+tab",
+    "назад": "alt+left", "страница назад": "alt+left", "go back": "alt+left",
+    "вперёд": "alt+right", "вперед": "alt+right", "страница вперёд": "alt+right", "go forward": "alt+right",
+    "адресная строка": "ctrl+l", "address bar": "ctrl+l",
+    "найди на странице": "ctrl+f", "поиск на странице": "ctrl+f", "find on page": "ctrl+f",
+    "увеличь масштаб": "ctrl+equal", "приблизь": "ctrl+equal", "zoom in": "ctrl+equal",
+    "уменьши масштаб": "ctrl+minus", "отдали": "ctrl+minus", "zoom out": "ctrl+minus",
+    "сбрось масштаб": "ctrl+0", "обычный масштаб": "ctrl+0", "reset zoom": "ctrl+0",
+    "обнови страницу": "f5", "перезагрузи страницу": "f5",
+    "переключи окно": "alt+tab", "следующее окно": "alt+tab", "switch apps": "alt+tab",
 }
 
 _MONTHS_RU = (
@@ -71,6 +94,8 @@ _MONTHS_RU = (
 
 class CommandRouter:
     def __init__(self, use_sir: bool = True, user_title: str = "сэр") -> None:
+        self._last_scroll_dir: int = 0
+        self._last_scroll_ts: float = 0.0
         self.update_persona(use_sir=use_sir, user_title=user_title)
 
     def update_persona(self, *, use_sir: bool, user_title: str) -> None:
@@ -160,13 +185,54 @@ class CommandRouter:
         if re.fullmatch(r"(включи\s+)?предыдущий\s+трек", lower):
             return RouteDecision(tier="T0_INSTANT", reason="fast_media_prev", fast_tool="media_control", fast_args={"action": "prev"}, fast_reply=f"Предыдущий трек{self.sir_suffix}")
 
-        # 5. System status & scroll
+        # 5. System status, diagnostics, workflows, tabs & directional scroll memory
+        if re.fullmatch(r"(проверь\s+компьютер|проверь\s+систему|диагностика(\s+системы)?|check\s+my\s+computer)", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_diagnose", fast_tool="diagnose_computer", fast_args={})
+        if re.fullmatch(r"(список\s+сценариев|мои\s+сценарии|покажи\s+сценарии|list\s+workflows)", lower):
+            return RouteDecision(tier="T0_INSTANT", reason="fast_list_workflows", fast_tool="list_workflows", fast_args={})
+        m_del_wf = re.fullmatch(r"(?:удали\s+сценарий|delete\s+workflow)\s+(.+)", lower)
+        if m_del_wf:
+            return RouteDecision(tier="T0_INSTANT", reason="fast_delete_workflow", fast_tool="delete_workflow", fast_args={"name": m_del_wf.group(1).strip()})
+        m_run_wf = re.match(r"^(?:запусти\s+сценарий|выполни\s+сценарий|run\s+workflow)\s+([^\s]+)(?:\s+(?:с|with)\s+(.+))?$", cleaned, re.IGNORECASE)
+        if m_run_wf:
+            wf_name = m_run_wf.group(1).strip()
+            wf_val = (m_run_wf.group(2) or "").strip()
+            return RouteDecision(
+                tier="T0_INSTANT",
+                reason="fast_run_workflow",
+                fast_tool="run_workflow",
+                fast_args={"name": wf_name, "value": wf_val},
+            )
+        m_tab = re.fullmatch(r"(?:переключи(?:сь)?\s+на\s+|открой\s+|switch\s+to\s+)?(?:вкладку|вкладка|tab)\s+([1-9])", lower)
+        if m_tab:
+            num = m_tab.group(1)
+            return RouteDecision(tier="T0_INSTANT", reason="fast_browser_tab_n", fast_tool="press_hotkey", fast_args={"keys": f"ctrl+{num}"}, fast_reply=f"Вкладка {num}{self.sir_suffix}")
         if re.fullmatch(r"(покажи\s+)?(статус|состояние|загрузку?)\s+(системы|пк|компьютера)", lower):
             return RouteDecision(tier="T0_INSTANT", reason="fast_status", fast_tool="system_status", fast_args={})
-        if re.fullmatch(r"(прокрути|листай|скролль?)\s+вниз", lower):
+        if re.fullmatch(r"(прокрути|листай|скролль?|scroll)\s+(вниз|down)\s+(чуть[- ]?чуть|немного|a\s+bit|a\s+little)", lower):
+            self._last_scroll_dir = -1
+            self._last_scroll_ts = time.monotonic()
+            return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_dn_small", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": -2}, fast_reply=f"Чуть ниже{self.sir_suffix}")
+        if re.fullmatch(r"(прокрути|листай|скролль?|scroll)\s+(вверх|up)\s+(чуть[- ]?чуть|немного|a\s+bit|a\s+little)", lower):
+            self._last_scroll_dir = 1
+            self._last_scroll_ts = time.monotonic()
+            return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_up_small", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": 2}, fast_reply=f"Чуть выше{self.sir_suffix}")
+        if re.fullmatch(r"(прокрути|листай|скролль?|scroll)\s+(вниз|down)", lower):
+            self._last_scroll_dir = -1
+            self._last_scroll_ts = time.monotonic()
             return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_dn", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": -5}, fast_reply=f"Прокрутил вниз{self.sir_suffix}")
-        if re.fullmatch(r"(прокрути|листай|скролль?)\s+вверх", lower):
+        if re.fullmatch(r"(прокрути|листай|скролль?|scroll)\s+(вверх|up)", lower):
+            self._last_scroll_dir = 1
+            self._last_scroll_ts = time.monotonic()
             return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_up", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": 5}, fast_reply=f"Прокрутил вверх{self.sir_suffix}")
+        if (
+            self._last_scroll_dir != 0
+            and (time.monotonic() - self._last_scroll_ts) <= 15.0
+            and re.fullmatch(r"(ещё|еще)\s+(чуть[- ]?чуть|немного)|(прокрути|листай)\s+(ещё|еще)|a\s+(little|bit)\s+more", lower)
+        ):
+            self._last_scroll_ts = time.monotonic()
+            amt = 2 * self._last_scroll_dir
+            return RouteDecision(tier="T0_INSTANT", reason="fast_scroll_more", fast_tool="mouse_action", fast_args={"action": "scroll", "scroll_amount": amt}, fast_reply=f"Готово{self.sir_suffix}")
 
         # 5.5 Direct text typing & key press (skip LLM completely!)
         m_type = re.match(r"^(?:напечатай|введи|вбей)\s+(?:текст\s+)?(.+)$", cleaned, flags=re.IGNORECASE)

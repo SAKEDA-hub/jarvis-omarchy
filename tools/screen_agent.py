@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from jarvis.core.uinput_ctl import input_ctl
 from tools.base import ToolContext, ToolResult, tool
@@ -22,6 +22,76 @@ log = logging.getLogger("jarvis.tools.screen")
 # Cache detected hyprctl dispatch mode ("lua" | "legacy") to avoid failed subprocess probes on every call
 _HYPRCTL_MODE: str | None = None
 _MAX_SCREENSHOTS_KEEP = 20
+
+
+def compute_zoom_crop_rect(
+    img_w: int,
+    img_h: int,
+    nx: float,
+    ny: float,
+    span_w: float = 280.0,
+    span_h: float = 220.0,
+) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
+    """Compute a clamped close-up pixel crop and its exact 0..1000 full-screen region (inspired by OpenSky zoom)."""
+    sw = max(40.0, min(500.0, float(span_w)))
+    sh = max(40.0, min(500.0, float(span_h)))
+    rx = max(0.0, min(1000.0 - sw, float(nx) - sw / 2.0))
+    ry = max(0.0, min(1000.0 - sh, float(ny) - sh / 2.0))
+
+    left = max(0, min(img_w - 2, int(round(img_w * rx / 1000.0))))
+    top = max(0, min(img_h - 2, int(round(img_h * ry / 1000.0))))
+    right = max(left + 2, min(img_w, int(round(img_w * (rx + sw) / 1000.0))))
+    bottom = max(top + 2, min(img_h, int(round(img_h * (ry + sh) / 1000.0))))
+
+    exact_region = (
+        left * 1000.0 / img_w,
+        top * 1000.0 / img_h,
+        (right - left) * 1000.0 / img_w,
+        (bottom - top) * 1000.0 / img_h,
+    )
+    return (left, top, right, bottom), exact_region
+
+
+def translate_crop_point(
+    local_nx: float,
+    local_ny: float,
+    region: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    """Translate 0..1000 coordinates inside a close-up crop back into 0..1000 full-screen coordinates."""
+    rx, ry, rw, rh = region
+    lx = max(0.0, min(1000.0, float(local_nx)))
+    ly = max(0.0, min(1000.0, float(local_ny)))
+    fx = max(rx, min(rx + rw, rx + (lx * rw) / 1000.0))
+    fy = max(ry, min(ry + rh, ry + (ly * rh) / 1000.0))
+    return round(fx, 2), round(fy, 2)
+
+
+def compute_patch_diff(
+    img_before: Image.Image,
+    img_after: Image.Image,
+    nx: float,
+    ny: float,
+    radius_px: int = 56,
+) -> float:
+    """Measure mean absolute RGB difference around a clicked point to verify visible UI effect."""
+    w, h = img_before.size
+    if img_after.size != (w, h):
+        img_after = img_after.resize((w, h), Image.Resampling.BILINEAR)
+    cx = int(round(max(0.0, min(1000.0, nx)) * w / 1000.0))
+    cy = int(round(max(0.0, min(1000.0, ny)) * h / 1000.0))
+    box = (
+        max(0, cx - radius_px),
+        max(0, cy - radius_px),
+        min(w, cx + radius_px),
+        min(h, cy + radius_px),
+    )
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return 0.0
+    a = img_before.crop(box).convert("RGB")
+    b = img_after.crop(box).convert("RGB")
+    diff = ImageChops.difference(a, b)
+    stat = ImageStat.Stat(diff)
+    return round(sum(stat.mean) / max(1, len(stat.mean)), 2)
 
 
 def _prune_old_screenshots(output_dir: Path, keep: int = _MAX_SCREENSHOTS_KEEP) -> None:
@@ -79,10 +149,48 @@ async def _prepare_screen_for_gui(ctx: ToolContext) -> None:
             pass
 
 
-async def _locate_visual_target(ctx: ToolContext, target_description: str) -> tuple[bool, float, float, str]:
-    """Use Gemini Vision on a fresh grim screenshot to return exact 0..1000 normalized (nx, ny) coordinates."""
-    if ctx.llm is None or not ctx.settings.has_gemini:
-        return False, 0.0, 0.0, "Для визуального поиска на экране нужен GEMINI_API_KEY."
+def _crop_region_to_jpeg_sync(
+    src_path: Path,
+    out_dir: Path,
+    nx: float,
+    ny: float,
+    span_w: float = 280.0,
+    span_h: float = 220.0,
+) -> tuple[Path, tuple[float, float, float, float]]:
+    with Image.open(src_path) as im:
+        w, h = im.size
+        crop_px, region = compute_zoom_crop_rect(w, h, nx, ny, span_w=span_w, span_h=span_h)
+        cropped = im.crop(crop_px).convert("RGB")
+        # Upscale small crops slightly for sharper text/icon reading
+        cw, ch = cropped.size
+        if max(cw, ch) < 640:
+            scale = min(2.0, 640.0 / max(1, max(cw, ch)))
+            cropped = cropped.resize((int(round(cw * scale)), int(round(ch * scale))), Image.Resampling.LANCZOS)
+        crop_path = out_dir / f"zoom_{int(time.time() * 1000)}.jpg"
+        cropped.save(crop_path, format="JPEG", quality=92, optimize=False)
+        return crop_path, region
+
+
+def _parse_vision_box(raw: str) -> dict[str, Any] | None:
+    match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+async def _locate_visual_target(
+    ctx: ToolContext,
+    target_description: str,
+    *,
+    refine_small: bool = True,
+) -> tuple[bool, float, float, str, Path | None]:
+    """Use Vision (Local Qwen VL or Gemini) with automatic OpenSky-style close-up zoom for small targets."""
+    if ctx.llm is None or not ctx.llm.has_vision:
+        return False, 0.0, 0.0, "Для визуального поиска нужен GEMINI_API_KEY или локальная Vision-модель (Qwen VL).", None
 
     await _prepare_screen_for_gui(ctx)
     out_dir = ctx.settings.resolve_path("data/screenshots")
@@ -101,31 +209,49 @@ async def _locate_visual_target(ctx: ToolContext, target_description: str) -> tu
         'Если элемент не виден на экране: {"found": false, "reason": "что видно вместо него"}.'
     )
     raw = await ctx.llm.analyze_image(path, prompt=prompt)
-    match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-    if not match:
-        return False, 0.0, 0.0, f"Vision не вернул координаты: {raw[:180]}"
-
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return False, 0.0, 0.0, f"Некорректный JSON от Vision: {raw[:160]}"
+    data = _parse_vision_box(raw)
+    if data is None:
+        return False, 0.0, 0.0, f"Vision не вернул корректный JSON: {raw[:160]}", path
 
     if not data.get("found"):
         reason = data.get("reason") or "элемент не виден"
-        return False, 0.0, 0.0, f"Элемент «{target_description}» не найден на экране ({reason})."
+        return False, 0.0, 0.0, f"Элемент «{target_description}» не найден на экране ({reason}).", path
 
+    box_w, box_h = 200.0, 120.0
     if "box_2d" in data and isinstance(data["box_2d"], list) and len(data["box_2d"]) == 4:
         ymin, xmin, ymax, xmax = [float(v) for v in data["box_2d"]]
         nx, ny = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
+        box_w, box_h = abs(xmax - xmin), abs(ymax - ymin)
     elif "x" in data and "y" in data:
         nx, ny = float(data["x"]), float(data["y"])
     else:
-        return False, 0.0, 0.0, f"Некорректные координаты Vision: {data}"
+        return False, 0.0, 0.0, f"Некорректные координаты Vision: {data}", path
 
     nx = max(0.0, min(1000.0, nx))
     ny = max(0.0, min(1000.0, ny))
     label = str(data.get("label") or target_description)
-    return True, nx, ny, label
+
+    # 2-stage close-up zoom refinement for small buttons/icons (OpenSky zoom technique)
+    if refine_small and (box_w < 130.0 or box_h < 85.0):
+        try:
+            crop_path, region = await asyncio.to_thread(
+                _crop_region_to_jpeg_sync, path, out_dir, nx, ny, 280.0, 220.0
+            )
+            zoom_prompt = (
+                f'Крупный план области экрана. Найди точную точку клика для: "{target_description}".\n'
+                "Используй координаты 0..1000 ВНУТРИ ЭТОГО КРУПНОГО ПЛАНА (0,0 — верхний левый угол картинки).\n"
+                'Верни ТОЛЬКО JSON: {"found": true, "x": 500, "y": 500} или {"found": false}.'
+            )
+            z_raw = await ctx.llm.analyze_image(crop_path, prompt=zoom_prompt)
+            crop_path.unlink(missing_ok=True)
+            z_data = _parse_vision_box(z_raw)
+            if z_data and z_data.get("found") and "x" in z_data and "y" in z_data:
+                nx, ny = translate_crop_point(float(z_data["x"]), float(z_data["y"]), region)
+                log.info("Zoom-refined target '%s' -> (%.1f, %.1f)", label, nx, ny)
+        except Exception as exc:
+            log.debug("Close-up zoom refinement skipped: %s", exc)
+
+    return True, nx, ny, label, path
 
 
 @tool(
@@ -158,8 +284,8 @@ async def take_screenshot(ctx: ToolContext) -> ToolResult:
     category="screen",
 )
 async def analyze_screen(ctx: ToolContext, question: str = "Что сейчас на экране?") -> ToolResult:
-    if ctx.llm is None or not ctx.settings.has_gemini:
-        return ToolResult(ok=False, message="Для Vision-анализа нужен GEMINI_API_KEY в .env.")
+    if ctx.llm is None or not ctx.llm.has_vision:
+        return ToolResult(ok=False, message="Для Vision-анализа нужен GEMINI_API_KEY или локальная Vision-модель (Qwen VL).")
     await _prepare_screen_for_gui(ctx)
     out_dir = ctx.settings.resolve_path("data/screenshots")
     path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir, for_vision=True)
@@ -171,14 +297,55 @@ async def analyze_screen(ctx: ToolContext, question: str = "Что сейчас 
 
 
 @tool(
+    name="inspect_screen_region",
+    description="Приблизить (крупный план) прямоугольную область экрана (координаты 0..1000) и подробно прочитать мелкий текст, кнопки или цифры.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "x": {"type": "number", "description": "Центр области X (0..1000)"},
+            "y": {"type": "number", "description": "Центр области Y (0..1000)"},
+            "w": {"type": "number", "description": "Ширина области (50..500, по умолчанию 300)"},
+            "h": {"type": "number", "description": "Высота области (50..500, по умолчанию 240)"},
+            "question": {"type": "string", "description": "Что рассмотреть на крупном плане"},
+        },
+        "required": ["x", "y"],
+    },
+    category="screen",
+)
+async def inspect_screen_region(
+    ctx: ToolContext,
+    x: float,
+    y: float,
+    w: float = 300.0,
+    h: float = 240.0,
+    question: str = "Опиши все элементы и текст в этой области.",
+) -> ToolResult:
+    if ctx.llm is None or not ctx.llm.has_vision:
+        return ToolResult(ok=False, message="Для Vision-анализа нужен GEMINI_API_KEY или локальная Vision-модель.")
+    await _prepare_screen_for_gui(ctx)
+    out_dir = ctx.settings.resolve_path("data/screenshots")
+    full_path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir, for_vision=False)
+    crop_path, _ = await asyncio.to_thread(_crop_region_to_jpeg_sync, full_path, out_dir, x, y, w, h)
+    try:
+        answer = await ctx.llm.analyze_image(
+            crop_path,
+            prompt=f"Крупный план экрана. Коротко и точно ответь на русском: {question}",
+        )
+        return ToolResult(ok=True, message=answer, attachments=[crop_path])
+    finally:
+        full_path.unlink(missing_ok=True)
+
+
+@tool(
     name="click_on_screen_visual",
-    description="Найти визуальный элемент (кнопку, контакт, иконку, поле, ссылку) на экране через Gemini Vision и точно кликнуть по нему мышью.",
+    description="Найти визуальный элемент (кнопку, контакт, иконку, поле, ссылку) на экране через Vision (с авто-зумом для мелких элементов), кликнуть по нему мышью и проверить визуальный отклик.",
     parameters={
         "type": "object",
         "properties": {
             "target_description": {"type": "string", "description": "Подробное описание элемента на экране (например: 'чат с контактом Любимая в левом списке Telegram')"},
             "double_click": {"type": "boolean"},
             "right_click": {"type": "boolean"},
+            "verify_effect": {"type": "boolean", "description": "Проверить изменение пикселей вокруг точки после клика (по умолчанию true)"},
         },
         "required": ["target_description"],
     },
@@ -189,8 +356,9 @@ async def click_on_screen_visual(
     target_description: str,
     double_click: bool = False,
     right_click: bool = False,
+    verify_effect: bool = True,
 ) -> ToolResult:
-    ok, nx, ny, label = await _locate_visual_target(ctx, target_description)
+    ok, nx, ny, label, before_path = await _locate_visual_target(ctx, target_description)
     if not ok:
         return ToolResult(ok=False, message=label)
 
@@ -198,7 +366,26 @@ async def click_on_screen_visual(
     try:
         pos = await asyncio.to_thread(input_ctl.click_norm, nx, ny, button=btn, double=double_click)
         log.info("Visual click '%s' at norm=(%.1f, %.1f) logical=%s", label, nx, ny, pos)
-        return ToolResult(ok=True, message=f"Клик выполнен по элементу «{label}» ({pos}).")
+
+        effect_note = ""
+        if verify_effect and before_path is not None and before_path.exists():
+            await asyncio.sleep(0.22)
+            out_dir = ctx.settings.resolve_path("data/screenshots")
+            after_path, _, _ = await asyncio.to_thread(_capture_wayland_screenshot_sync, out_dir, for_vision=True)
+
+            def _diff() -> float:
+                with Image.open(before_path) as b_im, Image.open(after_path) as a_im:
+                    return compute_patch_diff(b_im, a_im, nx, ny)
+
+            delta = await asyncio.to_thread(_diff)
+            after_path.unlink(missing_ok=True)
+            effect_note = (
+                f" (визуальный отклик подтверждён, Δ={delta})"
+                if delta >= 2.2
+                else f" (область вокруг точки не изменилась, Δ={delta} — проверь результат)"
+            )
+
+        return ToolResult(ok=True, message=f"Клик выполнен по элементу «{label}» ({pos}){effect_note}.")
     except Exception as exc:
         return ToolResult(ok=False, message=f"Ошибка клика мышью: {exc}")
 
@@ -225,7 +412,7 @@ async def click_and_type(
     press_enter: bool = False,
     clear_first: bool = False,
 ) -> ToolResult:
-    ok, nx, ny, label = await _locate_visual_target(ctx, target_description)
+    ok, nx, ny, label, _ = await _locate_visual_target(ctx, target_description)
     if not ok:
         return ToolResult(ok=False, message=label)
 

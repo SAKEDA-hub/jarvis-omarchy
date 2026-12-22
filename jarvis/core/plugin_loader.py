@@ -79,6 +79,8 @@ class PluginRegistry:
             categories.add("shell")
         if any(w in q for w in ("устройств", "пк", "комп", "ноут", "сервер", "mesh", "буфер", "синхрониз", "передай", "забери", "возьми", "удалён", "удален", "qwen", "квен", "ollama", "оллам", "сети", "сканир")):
             categories.add("mesh")
+        if any(w in q for w in ("сценари", "макрос", "workflow", "повторя", "цепочк")):
+            categories.add("workflow")
 
         if not categories:
             # Check if it's clearly a pure chat / knowledge question -> send ZERO tool schemas for minimal latency

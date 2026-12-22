@@ -333,6 +333,18 @@ class LLMClient:
 
     # ── Vision Analysis ───────────────────────────────────────────────────
 
+    @property
+    def has_vision(self) -> bool:
+        """True if Gemini Vision or any configured local/custom Vision model (e.g. Qwen 4 VL) is ready."""
+        if self._gemini is not None:
+            return True
+        return any(
+            p.kind == "openai_compatible"
+            and self._is_provider_ready(p)
+            and bool(p.vision_model.strip())
+            for p in self._ordered_candidates()
+        )
+
     async def analyze_image(self, image_path: Path, prompt: str) -> str:
         img_bytes = await asyncio.to_thread(image_path.read_bytes)
         mime = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"

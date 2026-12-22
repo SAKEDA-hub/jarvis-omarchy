@@ -18,7 +18,10 @@ from jarvis.config import AIProviderConfig, LocalLLMConfig, NodeMeshConfig, Peer
 from jarvis.core.llm import LLMClient
 from jarvis.core.local_llm_setup import pick_best_models, probe_openai_server, warmup_local_model
 from jarvis.core.mesh import MeshDiscoveryResponder, MeshManager
+from jarvis.core.router import CommandRouter
 from jarvis.core.theme_manager import PRESETS, build_theme, derive_palette, resolve_preset_key
+from jarvis.core.workflows import WorkflowStore, bind_workflow_steps
+from tools.screen_agent import compute_patch_diff, compute_zoom_crop_rect, translate_crop_point
 
 
 def test_theme_manager() -> None:
@@ -460,9 +463,61 @@ async def test_mesh_clipboard_heartbeat_and_udp_discovery() -> None:
     print("✓ mesh_clipboard_heartbeat_and_udp_discovery passed")
 
 
+def test_opensky_zoom_shortcuts_and_workflows() -> None:
+    from PIL import Image, ImageDraw
+
+    # 1. Close-up zoom geometry & coordinate translation
+    px_box, region = compute_zoom_crop_rect(1920, 1200, 500.0, 400.0, span_w=280.0, span_h=220.0)
+    assert px_box[2] > px_box[0] and px_box[3] > px_box[1]
+    fx, fy = translate_crop_point(500.0, 500.0, region)
+    assert abs(fx - 500.0) < 2.0 and abs(fy - 400.0) < 2.0
+
+    # 2. Post-click pixel diff verification
+    im_a = Image.new("RGB", (400, 300), (10, 20, 30))
+    im_b = im_a.copy()
+    assert compute_patch_diff(im_a, im_b, 500.0, 500.0) == 0.0
+    draw = ImageDraw.Draw(im_b)
+    draw.rectangle([180, 130, 220, 170], fill=(240, 240, 240))
+    assert compute_patch_diff(im_a, im_b, 500.0, 500.0) > 20.0
+
+    # 3. Fast local shortcuts + 15s directional scroll memory + diagnostics + workflow T0 routing
+    router = CommandRouter()
+    assert router.route("следующая вкладка").fast_args == {"keys": "ctrl+tab"}
+    assert router.route("верни закрытую вкладку").fast_args == {"keys": "ctrl+shift+t"}
+    assert router.route("вкладка 3").fast_args == {"keys": "ctrl+3"}
+    assert router.route("увеличь масштаб").fast_args == {"keys": "ctrl+equal"}
+    assert router.route("найди на странице").fast_args == {"keys": "ctrl+f"}
+    assert router.route("проверь компьютер").fast_tool == "diagnose_computer"
+    assert router.route("список сценариев").fast_tool == "list_workflows"
+    r_wf = router.route("запусти сценарий поиск с linux kernel")
+    assert r_wf.fast_tool == "run_workflow" and r_wf.fast_args == {"name": "поиск", "value": "linux kernel"}
+
+    r_sc = router.route("прокрути вниз чуть-чуть")
+    assert r_sc.fast_args == {"action": "scroll", "scroll_amount": -2}
+    r_more = router.route("ещё чуть-чуть")
+    assert r_more.fast_tool == "mouse_action" and r_more.fast_args == {"action": "scroll", "scroll_amount": -2}
+
+    # 4. Parameterized WorkflowStore (atomic JSON 0o600 + safe literal binding)
+    with tempfile.TemporaryDirectory() as td:
+        store = WorkflowStore(Path(td) / "workflows.json")
+        saved = store.save_workflow(
+            "Поиск на странице",
+            ["найди на странице", "wait 200", "напечатай {{query}} и нажми энтер"],
+        )
+        assert saved["name"] == "поиск-на-странице"
+        assert saved["fields"] == ["query"]
+        bound = bind_workflow_steps(saved["steps"], saved["fields"], single_value="qwen 4\nomarchy")
+        assert bound[2] == "напечатай qwen 4 omarchy и нажми энтер"
+        assert len(store.list_workflows()) == 1
+        assert store.delete_workflow("поиск-на-странице") is True
+        assert store.list_workflows() == []
+    print("✓ opensky_zoom_shortcuts_and_workflows passed")
+
+
 async def main() -> None:
     test_theme_manager()
     test_config_no_secrets_saved()
+    test_opensky_zoom_shortcuts_and_workflows()
     await test_local_qwen_streaming_and_tool_calls()
     await test_local_qwen_inline_tool_calls_and_400_retry()
     await test_local_llm_autodiscover_and_warmup()

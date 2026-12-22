@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from jarvis.core.llm import LLMClient
     from jarvis.core.memory import MemoryStore
     from jarvis.core.mesh import MeshManager
+    from jarvis.core.plugin_loader import PluginRegistry
+    from jarvis.core.router import CommandRouter
     from jarvis.core.safety import SafetyGate
 
 
@@ -46,6 +48,8 @@ class ToolContext:
     safety: "SafetyGate"
     llm: "LLMClient | None" = None
     mesh: "MeshManager | None" = None
+    plugins: "PluginRegistry | None" = None
+    router: "CommandRouter | None" = None
     source: str = "pc_voice"
     on_before_gui_action: Callable[[], None] | None = None
 
