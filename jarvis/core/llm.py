@@ -123,6 +123,7 @@ class LLMClient:
         self._last_ok: dict[str, float] = {}
         self._last_error: dict[str, str] = {}
         self._last_active_provider: str = ""
+        self._dynamic_local_base_url: str = ""
 
         self._init_cloud_clients()
         self._last_active_provider = self._initial_provider_label()
@@ -151,6 +152,14 @@ class LLMClient:
 
     def _ordered_candidates(self) -> list[AIProviderConfig]:
         providers = self.settings.effective_providers()
+        if self._dynamic_local_base_url:
+            rewritten: list[AIProviderConfig] = []
+            for p in providers:
+                if p.id == "qwen4_local":
+                    rewritten.append(p.model_copy(update={"base_url": self._dynamic_local_base_url}))
+                else:
+                    rewritten.append(p)
+            providers = rewritten
         active_id = (self.settings.llm.active_provider_id or "auto").strip()
         if active_id and active_id != "auto":
             primary = [p for p in providers if p.id == active_id]
@@ -203,13 +212,25 @@ class LLMClient:
         self._last_active_provider = self._initial_provider_label()
 
     def clear_provider_cooldown(self, provider_id: str | None = None) -> None:
-        """Immediately re-enable a provider (called when Mesh heartbeat detects the Qwen 4 PC is online!)."""
+        """Immediately re-enable a provider (called when Mesh heartbeat detects the Primary PC is online!)."""
         if provider_id:
             self._cooldown_until.pop(provider_id, None)
             self._last_error.pop(provider_id, None)
         else:
             self._cooldown_until.clear()
             self._last_error.clear()
+
+    def set_dynamic_local_base_url(self, base_url: str) -> None:
+        """Dynamically switch qwen4_local endpoint between LAN and Tailscale without mutating config.yaml."""
+        clean = _normalize_openai_base_url(base_url) if base_url.strip() else ""
+        if clean != self._dynamic_local_base_url:
+            self._dynamic_local_base_url = clean
+            if clean:
+                log.info("Dynamic Primary PC LLM route active: %s", clean)
+
+    def mark_provider_offline(self, provider_id: str = "qwen4_local", reason: str = "Primary PC offline") -> None:
+        """Immediately put Primary PC LLM into cooldown so cloud fallback happens with zero hang."""
+        self._mark_failure(provider_id, reason)
 
     def _init_gemini(self, *, vertexai: bool) -> None:
         from google import genai
@@ -567,11 +588,12 @@ class LLMClient:
             is_local_lan = any(tok in base_url for tok in ("127.0.0.1", "localhost", "192.168.", "10.", "172."))
             if provider.disable_thinking and ("qwen" in low_model or is_local_lan):
                 if ":11434" in base_url:
-                    # Ollama OpenAI-compat endpoint supports think:false & keep_alive
-                    payload["think"] = False
+                    # Ollama's /v1/chat/completions ignores `think: false` and ONLY disables
+                    # hidden Qwen 3 reasoning when `reasoning_effort: "none"` is sent (~8-10x faster!).
+                    payload["reasoning_effort"] = "none"
                     payload["keep_alive"] = "30m"
                 elif is_local_lan:
-                    # vLLM / llama.cpp / local servers support chat_template_kwargs (auto-retries on 400/422)
+                    # vLLM / llama.cpp / LM Studio support chat_template_kwargs (auto-retries on 400/422)
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
         return payload
 
@@ -602,7 +624,7 @@ class LLMClient:
                 tools=tools,
                 allow_extra_kwargs=attempt_extra,
             )
-            had_extra = any(k in payload for k in ("think", "keep_alive", "chat_template_kwargs"))
+            had_extra = any(k in payload for k in ("reasoning_effort", "think", "keep_alive", "chat_template_kwargs"))
 
             tc_acc: dict[int, dict[str, str]] = {}
             in_think = False
