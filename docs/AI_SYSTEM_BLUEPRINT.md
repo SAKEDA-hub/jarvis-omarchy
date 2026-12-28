@@ -375,21 +375,63 @@ sudo ufw allow from 192.168.1.0/24 to any port 11434 proto tcp comment "Ollama L
 # sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp comment "llama.cpp Qwen 4"
 ```
 
-### Шаг 4. Применение Hyprland, Dynamic Island и автозапуска на ПК
-1. Добавить правило `o.window({ class = "^jarvis$" }, { float = true, center = true, border_size = 0 })` в `~/.config/hypr/hyprland.lua`.
-2. Добавить 4 бинда из раздела 4.2 в `~/.config/hypr/bindings.lua`.
-3. Добавить `o.launch_on_start("$HOME/jarvis-omarchy/scripts/jarvis daemon-bg")` в `~/.config/hypr/autostart.lua`.
-4. Проверить: `hyprctl reload && hyprctl configerrors` (вывод должен быть пустым).
-5. Скопировать QML-файлы из `omarchy-dynamic-island/` в `~/.config/omarchy/plugins/io.github.ofa14-prog.dynamic-island/` и выполнить `omarchy-shell shell rescanPlugins`.
+### Шаг 4. Установка Dynamic Island, PhoneBoxAgent, Hyprland и автозапуска на ПК
+1. **Правило окна HUD** — добавить `o.window({ class = "^jarvis$" }, { float = true, center = true, border_size = 0 })` в `~/.config/hypr/hyprland.lua`.
+2. **Горячие клавиши** — добавить 4 бинда из раздела 4.2 в `~/.config/hypr/bindings.lua` (подставив фактический `$HOME`).
+3. **Автозапуск** — добавить `o.launch_on_start("$HOME/jarvis-omarchy/scripts/jarvis daemon-bg")` в `~/.config/hypr/autostart.lua`.
+4. **Проверка Hyprland:** `hyprctl reload && hyprctl configerrors` (вывод должен быть пустым).
+5. **Omarchy Dynamic Island (автоматическая установка, если ещё не стоит):**
+   ```bash
+   DI_DIR="$HOME/.config/omarchy/plugins/io.github.ofa14-prog.dynamic-island"
+   if [ ! -d "$DI_DIR" ]; then
+     mkdir -p "$HOME/.config/omarchy/plugins"
+     git clone https://github.com/ofa14-prog/omarchy-dynamic-island.git "$DI_DIR"
+   fi
+   cp ~/jarvis-omarchy/omarchy-dynamic-island/pages/JarvisPage.qml "$DI_DIR/pages/"
+   cp ~/jarvis-omarchy/omarchy-dynamic-island/components/JarvisReactor.qml "$DI_DIR/components/"
+   cp ~/jarvis-omarchy/omarchy-dynamic-island/services/JarvisService.qml "$DI_DIR/services/"
+   omarchy-shell shell rescanPlugins
+   ```
+6. **PhoneBoxAgent на ПК (опционально, если нужен отдельный агент PhoneBox прямо на ПК):**
+   - **Важно:** для управления **сразу и ноутбуком, и ПК** с телефона устанавливать `PhoneBoxAgent` на ПК **не обязательно** — телефон может быть подключён к ноутбуку, а ноутбук передаст команды на ПК по LAN Mesh (`:8777`).
+   - Если же нужно подключать телефон напрямую и к ПК:
+     1. Проверить наличие `~/.local/share/PhoneBox/app/PhoneBoxAgent`.
+     2. Если файла нет — установить PhoneBoxAgent тем же способом, как на ноутбуке (или скопировать папку `~/.local/share/PhoneBox/app/` с ноутбука по `scp`/`rsync`).
+     3. Создать `~/.config/systemd/user/phonebox.service` из раздела 5.2 и включить: `systemctl --user daemon-reload && systemctl --user enable --now phonebox.service`.
+     4. Настроить `~/.config/PhoneBox/config.json` (раздел 6), указав токен из `~/.config/jarvis-phonebox/token` и пару виджетов `jarvis-mic` (`2×6`) + `jarvis-panel` (`10×6`).
 
 ### Шаг 5. Сопряжение Ноутбук ↔ Основной ПК ↔ PhoneBox (за 30 секунд)
 1. **Единый токен:** прописать одинаковый `JARVIS_MESH_TOKEN` в `.env` на ноутбуке и на ПК, затем перезапустить `systemctl --user restart jarvis-phonebox.service` на обеих машинах.
-2. **На ноутбуке (или прямо с телефона в PhoneBox):**
+2. **Опциональные локальные файлы (не хранятся в Git):**
+   - При желании скопировать `~/jarvis-omarchy/assets/jarvis_voice_pack/` с ноутбука на ПК для кино-фраз.
+   - Перенести нужные облачные ключи (`GEMINI_API_KEY`, `GROQ_API_KEY`) в `.env` на ПК как авто-резерв.
+3. **На ноутбуке (или прямо с телефона в PhoneBox):**
    - Открыть плашку **`УЗЛЫ`** -> нажать **`СКАНИРОВАТЬ`** -> на найденном **`Основной ПК`** нажать **`Подключить`** (алиасы: `пк, комп, компьютер, pc`).
    - Открыть плашку **`ИИ / API`** -> нажать **`НАЙТИ QWEN`** -> на найденном сервере ПК нажать **`Подключить`** (автоматически поставит `P1` и сохранит Gemini как авто-резерв `P20`).
    - Нажать **`ПРОГРЕТЬ VRAM`** -> убедиться в ответе `VRAM прогрет`.
-3. **На основном ПК (чтобы ПК мог управлять ноутбуком):**
+4. **На основном ПК (чтобы ПК мог управлять ноутбуком):**
    - Открыть плашку **`УЗЛЫ`** -> **`СКАН LAN`** -> подключить **`Ноутбук`** (`id: laptop`, алиасы: `ноут, ноутбук, laptop`).
+
+---
+
+## 7.5. Готовый промпт для вставки в AI-чат на новом ПК
+
+Скопируй и отправь этот блок нейросети на будущем ПК с Omarchy Linux:
+
+```text
+Настрой на этом ПК (Omarchy Linux) полную экосистему J.A.R.V.I.S. + Dynamic Island + локальный Qwen 4 + связь с моим ноутбуком и PhoneBox строго по инструкции из репозитория:
+https://github.com/SAKEDA-hub/jarvis-omarchy (файл docs/AI_SYSTEM_BLUEPRINT.md).
+
+Что сделать по порядку:
+1. Склонируй репозиторий в ~/jarvis-omarchy и запусти ./install_omarchy.sh.
+2. Проверь наличие локального Qwen 4 (Ollama или llama-server). Если Ollama установлена — запусти bash ~/jarvis-omarchy/scripts/setup_qwen_pc.sh --expose-ollama --node-id pc --node-name "Основной ПК". Если ещё нет — сначала установи Ollama или уточни у меня, какой движок/модель ставить.
+3. Установи плагин Dynamic Island (если папки ~/.config/omarchy/plugins/io.github.ofa14-prog.dynamic-island нет — склонируй https://github.com/ofa14-prog/omarchy-dynamic-island.git), скопируй файлы из ~/jarvis-omarchy/omarchy-dynamic-island/ и выполни omarchy-shell shell rescanPlugins.
+4. Настрой Hyprland (~/.config/hypr/hyprland.lua, bindings.lua, autostart.lua) и проверь hyprctl reload && hyprctl configerrors. НЕ задавай фиксированный size для окна ^jarvis$.
+5. Если нужно подключать телефон напрямую и к этому ПК — проверь ~/.local/share/PhoneBox/app/PhoneBoxAgent (если нет, подскажи, как перенести с ноутбука), настрой ~/.config/PhoneBox/config.json с парой виджетов jarvis-mic (2×6) + jarvis-panel (10×6) и НЕ используй тему PhoneBox "terminal".
+6. Открой UFW порты 8777/TCP, 8778/UDP и 11434/TCP только для локальной подсети.
+7. Спроси у меня общий JARVIS_MESH_TOKEN (и при необходимости ключи GEMINI_API_KEY / GROQ_API_KEY) для записи в .env (chmod 600), никогда не коммить секреты и не используй смайлики в UI.
+8. В конце прогони .venv/bin/python tests/test_unified_system.py и чек-лист из раздела 8, покажи LAN IP, адрес узла :8777 и адрес Qwen API.
+```
 
 ---
 
